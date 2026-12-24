@@ -9,7 +9,7 @@
 - Python 3.11+
 - pyTelegramBotAPI 4.37.1, синхронный TeleBot с пулом потоков
 - SQLite через стандартный модуль Python
-- Groq API, yt-dlp, ytmusicapi, ShazamIO, LyricsGenius
+- Groq API (chat, image analysis and Whisper transcription), Genius HTTP API, LRCLIB, yt-dlp, ytmusicapi
 - Pillow, psutil, requests, FFmpeg/FFprobe
 - pytest и Ruff
 
@@ -23,7 +23,7 @@
 | `core/` | Сборка приложения, жизненный цикл, IPC, логирование, метрики и системные механизмы |
 | `control_manager.py` | Отдельный Telegram-процесс управления основным ботом |
 | `handlers/` | Telegram-команды, кнопки, маршрутизация и доставка ответов |
-| `services/` | Бизнес-логика, музыкальные источники, ИИ и внешние интеграции |
+| `services/` | Остальные бизнес-сервисы и переходный `LyricsService`; музыкальные search/runtime-компоненты находятся в `music/` |
 | `music/` | Новая модульная музыкальная подсистема: domain, application, ports, infrastructure и presentation |
 | `storage/` | SQLite, репозитории, соединения и кэш |
 | `security/` | Рейт-лимиты, модерация и защитные контуры |
@@ -32,41 +32,121 @@
 | `tests/` | Регрессионные, модульные и интеграционные тесты |
 | `docs/` | Пользовательская, эксплуатационная и архитектурная документация |
 
-Это карта ответственности, а не исчерпывающий перечень модулей. Перед изменениями проверяй фактическую структуру и импорты.
+Это карта ответственности, а не исчерпывающий перечень модулей. Перед изменениями проверяй фактическую структуру и импорты. Legacy music forwarding modules удалены, а service facades перенесены в `music/bootstrap`; оставшиеся переходные границы перечислены в [MUSIC_ARCHITECTURE.md](MUSIC_ARCHITECTURE.md).
 
-## 2.1. Новая музыкальная архитектура
+### Практическая карта импортов
 
-Музыкальная подсистема поэтапно переносится в отдельный пакет `music/`.
-Целевая схема, статусы результатов провайдеров, порядок миграции и обязательные
-инварианты описаны в [MUSIC_ARCHITECTURE.md](MUSIC_ARCHITECTURE.md) и
-[ADR 0006](adr/0006-modular-music-subsystem.md).
+- `main.py` и `core/` собирают приложение и его ресурсы; создание общих сервисов и клиентов должно происходить в существующем composition root.
+- `handlers/` зависит от публичных контрактов `services/` и `presentation/`, но не реализует SQL и инфраструктурные адаптеры.
+- `services/` использует `storage/` через его API; `storage/` не импортирует handlers или прикладные сервисы.
+- `security/` предоставляет защитные механизмы верхним слоям и не должен зависеть от Telegram UI.
+- В `music/` соблюдай отдельную схему зависимостей из раздела 3.1; не прокладывай импорты из нового пакета обратно через legacy `handlers/`, `services/` или `storage/`.
+- Не создавай новый shim-файл в `services/` или `storage/` ради сохранения старого пути без подтверждённого потребителя/теста и записи в `docs/DEPRECATIONS.md`. Сам факт существования реэкспорта не делает его ошибкой: проверяй конкретный контракт и направление зависимости.
 
-На время миграции старые `handlers/`, `services/` и `storage/` остаются
-активными. Первые move-only компоненты Telegram lyrics UI и модель поисковой
-сессии находятся в `music/presentation/telegram/`; чистые identity helpers —
-в `music/domain/identity.py`. `handlers/music_handlers.py` пока реэкспортирует
-эти символы для совместимости. Временные экспорты перечислены в
-[реестре deprecation](DEPRECATIONS.md) с removal gates и датами пересмотра. Новые use case подключаются к runtime только после регрессионных
-проверок соответствующего сценария. Не создавать параллельную бизнес-логику
-в legacy-классах.
 
-Новый доменный контракт `music.domain.results.ProviderOutcome` различает
-`ok`, `partial`, `empty`, `timeout`, `rate_limited`, `error` и `cancelled`.
-Только `empty` означает подтверждённое отсутствие результата; сбой провайдера
-не должен попадать в negative cache. `SearchDeadline` задаёт монотонный бюджет
-стадии и ограничивает дочерние дедлайны каждого провайдера.
+## 2.1. Текущая музыкальная архитектура
 
-`AudioDiscovery` запускает YouTube и SoundCloud независимо через адаптеры.
-Per-provider deadline строго короче общего бюджета стадии. Результаты
-завершившегося провайдера сохраняются даже при таймауте другого; агрегат
-помечается `partial`, если выдача есть, но хотя бы один источник деградировал.
-Для одного или слабо подтверждённого lyric-кандидата `MusicService` параллельно
-выполняет поиск по исходному запросу и объединяет оба результата в общем
-бюджете стадии. Метаданные кандидата очищаются от cookies, headers, tokens и
-служебных данных извлечения до передачи в Domain.
+Активная музыкальная подсистема находится в `music/`. Это не параллельная
+экспериментальная реализация: новые музыкальные изменения вносятся в этот
+пакет. Legacy forwarding modules для MusicService, music policies, task queue,
+popular catalog, Telegram music handlers и SQLite music cache удалены.
+
+- `music/domain/` — модели, identity-политики и типизированные исходы
+  провайдеров; не зависит от Telegram, SQLite и внешних API.
+- `music/ports/` — контракты провайдеров, каталогов, кэша и состояния.
+- `music/application/` — поиск, candidate cascade, ranking, recovery,
+  session-bound use cases и orchestration; не импортирует конкретные адаптеры.
+- `music/infrastructure/` — YouTube/SoundCloud/YouTube Music, SQLite cache,
+  provider runtime, concurrency, task queue и audio download adapters.
+- `music/presentation/telegram/` — маршрутизация callback, session/UI state,
+  search/download workflows, result presentation и Top-10.
+- `music/bootstrap/` — composition root, runtime, service facades, provider
+  composition и lifecycle музыкальной подсистемы.
+
+`music/` является действующей музыкальной реализацией, а не планом миграции.
+Шесть этапов перестройки охватили domain/ports, provider infrastructure,
+search orchestration, download lifecycle, lyrics/Telegram workflows, а также
+cache/concurrency/compatibility. Состав модулей и точные ограничения каждого
+слоя приведены в [MUSIC_ARCHITECTURE.md](MUSIC_ARCHITECTURE.md).
+
+`MusicSearchEntryWorkflow` отвечает за admission и dispatch нового запроса;
+`MusicAudioSearchWorkflow` — за session-bound audio search и терминальный
+результат; `MusicDownloadWorkflow` — за выбор, admission, скачивание, upload
+и cleanup. `MusicSessionManager`, `MusicScreenManager` и
+`MusicWorkerManager` разделяют session identity, временные UI-экраны и
+worker/RequestGuard lifecycle. Не дублируй эти обязанности в legacy handlers.
+
+Top-10 использует один `PopularArtistStateStore` с generation-проверками
+и отдельную lane на существующем `MusicTaskQueue`: четыре worker-потока и
+восемь pending slots. Отдельный `PopularWorkerPool` не существует. Состояние
+scope хранится одной записью; совместимые mapping views не создают параллельные
+словари. Telegram I/O выполняется без удержания state lock. Worker проверяет
+generation до обращения к каталогу и перед публикацией результата; отмена
+сессии устанавливает cooperative cancel event и снимает queued задачи.
+RequestGuard concurrency lease передаётся в фон только если он уже был
+зарезервирован внешним admission-контекстом; Top-10 не занимает и не
+освобождает чужой общий слот.
+
+Voice/photo pipeline использует ограниченный executor и semaphore на четыре
+задачи. Telegram handler выполняет только admission и submit; загрузка и
+обработка медиа выполняются в worker. Telegram download ограничен размером,
+сетевыми таймаутами и общим deadline; FFprobe имеет отдельный timeout.
+Shutdown выставляет cancellation event и отменяет ожидающие задачи. Если
+после deadline остаются только download workers, они не запускают AI/DB work
+после возврата из загрузки, поэтому не блокируют SQLite maintenance; активная
+AI-обработка по-прежнему удерживает зависимые ресурсы до завершения или
+bounded shutdown timeout. Голосовые сообщения транскрибируются Whisper;
+Shazam/audio-recognition pipeline отсутствует.
+
+При shutdown приложение сначала сигнализирует music, media, Top-10 и
+subscription workers, затем останавливает Telegram polling/client и отдельно
+ожидает worker pools в пределах общего deadline. Проверки обязательной
+подписки выполняются в ограниченном executor (не более четырёх запросов);
+handler ждёт не более трёх секунд, а Bot API request ограничен четырьмя
+секундами. Истёкший caller deadline не удаляет активный per-user flight:
+повторный запрос не запускает дубликат, пока старый worker не завершился.
+
+`DailyReportService.stop()` ограничен пятью секундами; Telegram send/document
+имеют четырёхсекундный timeout, а ожидание Retry-After прерывается stop event.
+Quota-alert delivery имеет отдельный supervisor с двухсекундным shutdown
+budget. Listener unbind выполняется до ожидания worker; quota worker не
+удерживает bot shutdown или SQLite maintenance, поскольку не владеет этими
+ресурсами.
+
+Polling передаёт `skip_pending=True` только первой попытке запуска.
+Флаг потребляется до вызова `infinity_polling`, поэтому все reconnect attempts
+используют `skip_pending=False`; ручное чтение/осушение backlog перед polling
+не выполняется.
+
+Lyrics orchestration находится в `music/bootstrap/lyrics_service.py` и
+собирает application/infrastructure capabilities. `services/lyrics_service.py`
+не является активным facade. Query parser и matching policies находятся в
+`music/application/` и `music/domain/`; Genius transport — собственный
+bounded HTTP client в `music/infrastructure/providers/genius_http_client.py`,
+LRCLIB transport остаётся в infrastructure. Не возвращай зависимость
+`lyricsgenius` и не создавай параллельный provider/cache state. Подробная
+карта модулей описана в [MUSIC_ARCHITECTURE.md](MUSIC_ARCHITECTURE.md).
+
+## 2.2. Безопасное удаление и объединение модулей
+
+Файл не является лишним только потому, что у другого модуля похожее имя,
+набор провайдеров или вспомогательная функция. До удаления или объединения
+проследи полный production call graph целевой ветки: composition root,
+внедрённые callback, module aliases, monkeypatch/introspection-контракты и
+тесты. Зафиксируй текущий успешный сценарий и деградированные исходы
+(пустой результат, ошибка провайдера, timeout, cancellation и fallback) в
+профильном архитектурном документе.
+
+Сначала перенеси поведение и владение зависимостями, затем добавь регрессионные
+тесты. Старый модуль удаляй только после прохождения конкретного removal gate.
+Если меняются границы, синхронно обновляй README, этот документ,
+`docs/MUSIC_ARCHITECTURE.md` и `docs/DEPRECATIONS.md`. Не объявляй активную
+реализацию deprecated, пока у неё нет реальной замены и проверяемого условия
+удаления. Compatibility alias и активный implementation module — разные
+категории.
+
 
 ## 3. Границы слоёв
-
 1. `handlers/` принимает обновления, валидирует ввод, вызывает сервисы и отправляет ответы. Бизнес-логика, SQL и сетевой парсинг здесь не размещаются.
 2. `services/` содержит бизнес-логику и интеграции. Прямой доступ к SQLite в обход `storage/` запрещён.
 3. `storage/` владеет SQL, соединениями, миграциями, репозиториями и кэшем.
@@ -75,6 +155,35 @@ Per-provider deadline строго короче общего бюджета ст
 6. `presentation/` отвечает за форматирование и безопасную доставку.
 
 Расширяй существующие компоненты. Не создавай параллельные обработчики, сервисы, источники состояния или конфигурационные механизмы без обоснованной необходимости.
+
+## 3.1. Контракт зависимостей модульных подсистем
+
+Для новых модульных подсистем (в первую очередь `music/`) направление
+зависимостей фиксируется следующим образом:
+
+- `domain/` содержит модели, правила и чистые алгоритмы. Он не импортирует
+  application, ports, infrastructure, presentation или legacy-пакеты
+  `handlers/`, `services/`, `storage/`, `security/`, `core/`.
+- `ports/` содержит контракты, необходимые application-сценариям. Он может
+  зависеть от domain, но не от application и конкретных адаптеров.
+- `application/` координирует use cases и зависит от domain и ports.
+  Он не импортирует Telegram handlers, legacy services, storage или
+  конкретные infrastructure-адаптеры.
+- `infrastructure/` реализует ports и может зависеть от domain и внешних
+  библиотек. Она не зависит от application, presentation или legacy UI.
+- `presentation/` преобразует входные события и результаты use cases.
+  Она не обращается напрямую к storage, provider adapters или legacy services.
+- Composition root создаёт конкретные реализации и связывает их с use cases.
+  Конкретные зависимости не должны собираться внутри domain/application.
+
+Legacy music forwarding modules удалены после миграции callers и тестов.
+Не добавляй новый alias; новая логика не должна импортировать legacy-фасад.
+
+Эти правила проверяются AST-тестами в
+`tests/music/test_music_architecture_boundaries.py`. Проверка охватывает
+абсолютные и относительные импорты. Она не доказывает отсутствие динамических
+зависимостей, поэтому при ревью дополнительно проверяются конструкторы,
+передаваемые зависимости и вызовы через фасады.
 
 ## 4. Потоки и фоновые задачи
 
@@ -91,9 +200,9 @@ TeleBot работает в многопоточном режиме; разме�
 - освобождение request-guard слотов в любом пути завершения;
 - завершение worker-потоков до закрытия используемых ими ресурсов.
 
-Python-потоки нельзя безопасно принудительно остановить. Длительные задачи должны использовать предусмотренные механизмы отмены и таймауты.
+Python-потоки нельзя безопасно принудительно остановить. Длительные задачи должны использовать предусмотренные механизмы отмены и таймауты. Ошибки телеметрии и очистки временного Telegram-статуса не должны менять уже отправленный пользователю терминальный результат или провоцировать противоречивое повторное сообщение.
 
-`core/task_supervisor.py` владеет учётом `Future`-задач, которые создают `MusicService` и `AIService`. Он не заменяет executors и не меняет их worker limits, provider semaphores, rate limiters или `MusicTaskQueue`. При завершении приложения Supervisor атомарно закрывает admission для новых executor-задач, отменяет ожидающие `Future` и ожидает уже запущенные задачи в рамках общего monotonic deadline. Если работа не завершилась, `Application` не закрывает сервисы и клиентов, которыми эти задачи могут пользоваться. Отмена `Future` не останавливает выполняющийся Python-поток.
+`core/task_supervisor.py` владеет учётом `Future`-задач, которые создают `MusicService` и `AIService`. Он не заменяет executors и не меняет их worker limits, provider semaphores, rate limiters или `MusicTaskQueue`. При завершении приложения Supervisor атомарно закрывает admission для новых executor-задач, отменяет ожидающие `Future` и повторно собирает snapshot отслеживаемых задач, если новые уже запущенные `Future` были зарегистрированы во время ожидания. Все snapshot-ы используют один общий monotonic deadline. Если работа не завершилась, `Application` не закрывает сервисы и клиентов, которыми эти задачи могут пользоваться. Отмена `Future` не останавливает выполняющийся Python-поток.
 
 
 ## 5. SQLite и кэш
@@ -108,7 +217,7 @@ Python-потоки нельзя безопасно принудительно �
 - Используй общую фабрику соединений `storage/sqlite_connection.py`.
 - Каждая операция владеет своим соединением; не разделяй connection между произвольными потоками.
 - Учитывай WAL, busy timeout, блокировки и короткие транзакции.
-- Не запускай полную очистку музыкального кэша в пользовательском запросе: `SQLiteMusicCache.maintenance()` выполняет удаление истёкших записей и ограничение дискового объёма вне hot path. Периодический запуск должен принадлежать общему lifecycle supervisor, а не отдельному daemon-потоку хранилища. В текущей реализации `Application` запускает `PeriodicMaintenanceWorker` с интервалом 15 минут; worker останавливается до закрытия `MusicService`. Если callback не завершился в пределах shutdown timeout, зависимые ресурсы не закрываются.
+- Не запускай полную очистку музыкального кэша в пользовательском запросе: `SQLiteMusicCache.maintenance()` удаляет истёкшие записи и ограничивает суммарный логический объём всех четырёх таблиц — поиска, track metadata, Top-10 и Telegram file_id — вне hot path. Цикл pruning ограничен 1000 пакетами удаления; один пакет удаляет до 100 старейших записей из очередной таблицы. Если после лимита целевой логический размер не достигнут, maintenance пишет предупреждение и завершает проход, не зацикливаясь. После commit выполняется ограниченный `PRAGMA incremental_vacuum(256)`; схема включает `auto_vacuum=INCREMENTAL`, поэтому освобождение свободных страниц происходит порциями, без полного `VACUUM`. Периодический запуск принадлежит общему lifecycle supervisor, а не отдельному daemon-потоку хранилища. `Application` запускает `PeriodicMaintenanceWorker` с интервалом 15 минут; worker останавливается до закрытия `MusicService`. Если callback не завершился в пределах shutdown timeout, зависимые ресурсы не закрываются.
 - Не держи транзакцию во время сетевого запроса или длительной обработки.
 - Для атомарной проверки с записью используй подходящий режим транзакции; резервирование квот требует атомарности.
 - Не удаляй SQLite и WAL-файлы при работающих потребителях.
@@ -116,10 +225,11 @@ Python-потоки нельзя безопасно принудительно �
 
 ## 6. Внешние сервисы и квоты
 
-Внешний источник может быть недоступен, вернуть пустой результат, ограничить частоту или изменить формат ответа. Сбой Genius, LRCLIB, YouTube, SoundCloud, Shazam, YouTube Music или Groq не должен без необходимости ронять хендлер или весь процесс.
+Внешний источник может быть недоступен, вернуть пустой результат, ограничить частоту или изменить формат ответа. Сбой Genius HTTP API, LRCLIB, YouTube, SoundCloud, YouTube Music или Groq не должен без необходимости ронять хендлер или весь процесс.
 
 При интеграции:
 
+- Genius transport находится в `music/infrastructure/providers/genius_http_client.py`: не возвращай зависимость `lyricsgenius`. API Bearer token передаётся только на `api.genius.com`; публичные страницы текстов запрашиваются без авторизации. Клиент ограничивает размер ответа, redirects, общий deadline и проверяет cancellation между чанками. Ошибки HTTP, rate limit и WAF классифицируются через `GeniusProviderError`.
 - задавай сетевые таймауты и ограничивай объём данных;
 - проверяй и нормализуй ответы;
 - изолируй ошибки отдельных источников;
@@ -147,13 +257,27 @@ Silent Chat блокирует входящие сообщения и обычн
 
 ### 7.1 Ограничения подписки и фонового статуса
 
-- Проверки обязательной подписки объединяются для одного пользователя; число одновременных обращений к Telegram API ограничено четырьмя.
+- Проверки обязательной подписки объединяются для одного пользователя; число одновременных обращений к Telegram API ограничено четырьмя. Handler ждёт результат до трёх секунд, а вызов Telegram API имеет timeout четыре секунды. При timeout текущий worker остаётся единственным inflight для пользователя до завершения; force retry не создаёт дубликат.
 - Повторные уведомления о необходимости подписки ограничены cooldown на пользователя и чат. Callback подтверждения также имеет per-user cooldown.
 - Typing-индикатор — best-effort: одновременно допускается не более четырёх worker-потоков. При исчерпании ёмкости индикатор пропускается, основной запрос продолжается.
 - Служебные строки moderation_user_events хранятся 90 дней, moderation_attempts — 24 часа. Очистка выполняется периодически по мере записи (не реже чем после 1000 записей или суток).
 - История санкций (moderation_episodes, moderation_mutes, moderation_admin_actions) и пользовательские профили автоматически этой очисткой не удаляются.
 
 ## 8. Логирование и приватность
+
+В developer log сохраняй DEBUG для собственных событий приложения, но не
+пересылай потоковый DEBUG yt-dlp (каждая страница/элемент выдачи) и DEBUG
+низкоуровневого HTTP-транспорта. Ожидаемые случаи отсутствия аудиоформатов
+(SABR/only-images/requested-format-unavailable) должны отражаться итогом
+адаптера, а не отдельными WARNING/ERROR на каждый кандидат. Отказы кандидатов
+и таймауты провайдеров агрегируй один раз на поиск; не записывай отдельное
+событие для каждого отброшенного кандидата или позднего Future.
+Предупреждение о заполнении Top-10 очереди выводи один раз на эпизод
+переполнения, а не для каждого отклонённого callback. Telegram progress updates
+должны быть best-effort: ошибка обновления статуса не должна останавливать
+поиск провайдеров. После неоднозначной попытки отправки terminal/lyrics
+сообщения не запускай второй общий ответ автоматически. Не подавляй
+неожиданные ошибки и полезные предупреждения провайдера.
 
 Используй существующую настройку логирования и единый диагностический контекст: `trace`, `chat` и тег подсистемы, например `[MUSIC]`, `[AI]`, `[GROQ]`.
 
@@ -183,6 +307,8 @@ py -3 -m venv .venv
 python -m pytest -q
 ruff check .
 ```
+
+Ruff Format применяй инкрементально: форматируй только новые или изменённые Python-файлы, не запускай массовую переформатировку старого дерева. Для затронутых файлов используй `ruff format --check path/to/file.py`; если форматирование требуется — `ruff format path/to/file.py`, затем повтори проверку. Форматтер пока не является глобальным CI gate.
 
 Музыкальные тесты находятся в `tests/music/` и сгруппированы по слоям:
 `application/`, `domain/`, `handlers/`, `infrastructure/`, `presentation/`,
@@ -271,11 +397,12 @@ ruff check handlers/music_handlers.py services/music_service.py
 ## Музыкальный поиск: контракты фаз
 
 - `RawTrackCandidate` описывает результат провайдера до скоринга. `uploader` — издатель/канал, а не автоматически исполнитель; `is_flat` отмечает облегчённые метаданные.
-- Сырые результаты прямого аудиопоиска кэшируются отдельно от ранжированных результатов с префиксом `audio_raw:v2`. При чтении скоринг выполняется заново.
+- Сырые результаты прямого аудиопоиска кэшируются отдельно от ранжированных результатов с префиксом `audio_raw:v3:combined`. При чтении скоринг выполняется заново.
 - Не отбрасывай кандидатов по версии, популярности, длительности или отсутствующему исполнителю на уровне сбора. Такие признаки оцениваются после объединения источников.
-- Фаза A параллельно опрашивает YouTube/SoundCloud в общем окне до 10 секунд; если есть варианты нормализации, до 2 секунд резервируется на одну recovery-стадию. Поиск по кандидатам текста имеет общий дедлайн 10 секунд.
+- Прямой YouTube/SoundCloud поиск использует общий бюджет 22 секунды: до 18 секунд на primary wave, до 2 секунд grace и до 2 секунд recovery reserve. Candidate-provider stage имеет общий дедлайн 35 секунд и primary deadline 20 секунд; отдельный recovery/extension бюджет остаётся внутри общего deadline.
 - Отмена Future не гарантирует остановку уже работающего сетевого вызова; поздние результаты не должны попадать в завершённую пользовательскую сессию.
 
+- Сборщик provider results не выполняет сетевые запросы внутри цикла обработки каждого трека. Кандидаты с подходящим названием, но без исполнителя остаются provisional; после ранжирования финализатор параллельно уточняет метаданные максимум для трёх лучших flat-кандидатов за короткий дедлайн и повторяет identity verdict. Не подтверждённые или противоречивые варианты не попадают в Telegram; исключение — точное совпадение выразительного названия без противоречащих данных об исполнителе.
 - Фаза B уточняет метаданные не более чем у трёх неоднозначных кандидатов; запросы ограничены коротким дедлайном и кооперативной отменой. Сырые данные для кэша не мутируются.
 
 - Для прямого и lyric-led аудиопоиска нельзя отменять второй провайдер только потому, что первый уже набрал `max_results`; оба получают оставшееся общее окно до дедлайна.
@@ -291,15 +418,50 @@ Candidate provider work is admitted through an instance-scoped six-slot semaphor
 
 ### Provider outcome contract
 
-`services/provider_outcome.py` defines `ProviderOutcome` and `ProviderStatus`
-(`success`, `not_found`, `transient_error`, `cancelled`, `system_error`).
-Audio provider calls in `MusicService` are adapted at the worker boundary; legacy
-list-returning methods remain available. `LyricsService.search_outcome()` exposes the
-same typed contract for Genius without changing the existing `search()` return type.
-A transient provider failure must not be treated as a valid empty search or cached as a
-negative result. In lyric-led handlers, both an explicit empty candidate list and
-a missing result value are no-match outcomes for the audio phase; neither triggers a
-blind retry of the raw lyric phrase. Direct-search fallback is allowed only when the
-original input independently identifies one of the resolved artist/title candidates.
-Identity confirmation also requires strong artist evidence; partial fuzzy overlap is
-not sufficient to accept a contradictory artist.
+`music/domain/results/provider_outcome.py` defines the active typed domain
+contract: `ok`, `partial`, `empty`, `timeout`, `rate_limited`,
+`error`, and `cancelled`. Only `empty` is a confirmed no-match result.
+`MusicSearch` and candidate-provider collectors use this contract in their respective execution paths.
+
+`services/provider_outcome.py` is a separate legacy contract
+(`success`, `partial`, `not_found`, `timeout`, `rate_limited`,
+`transient_error`, `cancelled`, `system_error`) still used by compatibility
+paths in `MusicService` and `LyricsService`. These enums are not aliases:
+keep their adapters explicit and do not silently mix statuses. Future
+cancellation must remain `cancelled`, not become a generic provider error.
+
+
+Telegram music session state is owned by `music/presentation/telegram/music_session_manager.py`; handler closures retain compatibility wrappers and UI callback wiring.
+
+## 13. CI и быстрый smoke-набор
+
+GitHub Actions запускает полный `python -m pytest -q`; в этот suite входят
+архитектурные тесты `tests/architecture/test_architecture_boundaries.py` и
+`tests/music/test_music_architecture_boundaries.py`, а также проверки legacy
+экспортов `tests/music/test_deprecation_compatibility.py`. Их нельзя исключать
+из полного CI. Ruff запускается по полному набору правил, заданному в
+`pyproject.toml`.
+
+Stage 6 расширяет AST-контракты для `domain`, `ports`, `application` и
+`presentation` и проверяет идентичность legacy-экспортов D-MUSIC-001..004.
+Фабрика `MusicTaskQueue` создаётся в `handlers/__init__.py` и передаётся
+в `register_music_handlers()` через `task_queue_factory`; presentation не
+импортирует инфраструктурную очередь напрямую.
+
+Для короткой локальной обратной связи помечены тесты smoke-набора:
+
+```powershell
+python -m pytest -m smoke -q
+```
+
+Smoke включает типизированные исходы провайдеров, audio discovery, базовые
+audio/download/session workflows, legacy module aliases и архитектурные
+границы. Целевой ориентир — 15–30 секунд; фактическое время нужно измерить
+локально. Если набор стабильно выходит за этот бюджет, сокращай его только
+после анализа длительности тестов, не ослабляя assertions и не исключая
+важные контракты. Полная регрессия остаётся обязательной перед интеграцией:
+
+```powershell
+python -m pytest -q
+python -m ruff check .
+```

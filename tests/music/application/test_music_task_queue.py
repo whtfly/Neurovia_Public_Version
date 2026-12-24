@@ -1,8 +1,11 @@
+import pickle
 import threading
 import time
+
+import pytest
 from types import SimpleNamespace
 
-from services.music_task_queue import MusicTaskQueue
+from music.infrastructure.task_queue import MusicTaskQueue
 
 
 def make_session():
@@ -70,6 +73,64 @@ def test_music_queue_allows_only_one_waiting_task_per_user():
 
     release.set()
     queue.shutdown(wait_timeout=1)
+
+
+def test_music_queue_runs_cleanup_when_queued_session_is_cancelled():
+    started = threading.Event()
+    release = threading.Event()
+    cleanup_calls = []
+    cancelled_session = make_session()
+    queue = MusicTaskQueue(max_workers=1, max_pending=3)
+
+    queue.submit(
+        1,
+        make_session(),
+        lambda: (started.set(), release.wait(timeout=2)),
+        name="music-blocking",
+    )
+    assert started.wait(timeout=1)
+
+    queue.submit(
+        2,
+        cancelled_session,
+        lambda: None,
+        name="music-cancelled-with-cleanup",
+        on_finish=lambda: cleanup_calls.append("cancelled"),
+    )
+    cancelled_session.cancel_event.set()
+    assert queue.cancel_session(cancelled_session) == 1
+
+    assert cleanup_calls == ["cancelled"]
+    release.set()
+    assert queue.shutdown(wait_timeout=1)
+
+
+def test_music_queue_runs_cleanup_when_shutdown_discards_queued_task():
+    started = threading.Event()
+    release = threading.Event()
+    cleanup_calls = []
+    queue = MusicTaskQueue(max_workers=1, max_pending=3)
+
+    queue.submit(
+        1,
+        make_session(),
+        lambda: (started.set(), release.wait(timeout=2)),
+        name="music-blocking",
+    )
+    assert started.wait(timeout=1)
+
+    queue.submit(
+        2,
+        make_session(),
+        lambda: None,
+        name="music-shutdown-with-cleanup",
+        on_finish=lambda: cleanup_calls.append("shutdown"),
+    )
+    queue.begin_shutdown()
+
+    assert cleanup_calls == ["shutdown"]
+    release.set()
+    assert queue.wait_for_shutdown(wait_timeout=1)
 
 
 def test_music_queue_skips_cancelled_waiting_session():
@@ -188,7 +249,6 @@ def test_music_queue_round_robins_users_after_active_task():
     release_second_user.set()
     assert same_user_followup_started.wait(timeout=1)
     queue.shutdown(wait_timeout=1)
-
 
 
 def test_music_queue_handles_10_20_and_30_users_with_bounded_workers():
@@ -316,6 +376,7 @@ def test_music_queue_shutdown_reports_incomplete_workers_and_can_be_joined_later
         release.set()
         queue.shutdown(wait_timeout=1)
 
+
 def test_cancel_after_dispatch_before_worker_body_skips_target():
     queue = MusicTaskQueue(max_workers=1, max_pending=4)
     first_started = threading.Event()
@@ -361,7 +422,6 @@ def test_cancel_after_dispatch_before_worker_body_skips_target():
         queue.shutdown(wait_timeout=2)
 
 
-
 def test_music_queue_accepts_legacy_session_without_cancel_event():
     queue = MusicTaskQueue(max_workers=1, max_pending=1)
     started = threading.Event()
@@ -378,3 +438,131 @@ def test_music_queue_accepts_legacy_session_without_cancel_event():
         assert started.wait(timeout=1)
     finally:
         queue.shutdown(wait_timeout=1)
+
+
+def test_music_queue_discards_task_when_slot_admission_raises():
+    cleanup = threading.Event()
+    target_ran = threading.Event()
+    admission_calls = []
+
+    def acquire_slot(owner_id):
+        admission_calls.append(owner_id)
+        raise RuntimeError("request guard unavailable")
+
+    queue = MusicTaskQueue(
+        max_workers=1,
+        max_pending=2,
+        acquire_slot=acquire_slot,
+        release_slot=lambda _owner_id: None,
+    )
+
+    try:
+        accepted, reason, _ = queue.submit(
+            901,
+            make_session(),
+            target_ran.set,
+            name="music-admission-failure",
+            on_finish=cleanup.set,
+        )
+        assert accepted, reason
+        assert cleanup.wait(timeout=1)
+        assert not target_ran.is_set()
+        assert admission_calls == [901]
+        assert queue.pending_count == 0
+
+        # A failed admission must not leave the owner permanently pending.
+        accepted, reason, _ = queue.submit(
+            901,
+            make_session(),
+            lambda: None,
+            name="music-admission-retry",
+        )
+        assert accepted, reason
+    finally:
+        assert queue.shutdown(wait_timeout=1)
+
+
+def test_music_queue_runs_cleanup_when_worker_thread_cannot_start(monkeypatch):
+    from types import SimpleNamespace
+
+    from music.infrastructure import task_queue as queue_module
+
+    cleanup_calls = []
+
+    class FailingThread:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread creation failed")
+
+    queue = MusicTaskQueue(max_workers=1, max_pending=1)
+    session = make_session()
+    task = SimpleNamespace(
+        owner_id=1,
+        session=session,
+        name="music-thread-start-failure",
+        target=lambda: None,
+        context=None,
+        on_start=None,
+        on_finish=lambda: cleanup_calls.append(True),
+    )
+    queue._dispatching[1] = task
+    monkeypatch.setattr(queue_module.threading, "Thread", FailingThread)
+
+    queue._finish_dispatch(task, acquired=False, start_worker=True)
+
+    assert cleanup_calls == [True]
+    assert queue.pending_count == 0
+    assert queue.active_count == 0
+
+
+@pytest.mark.parametrize(
+    ("max_workers", "max_pending"),
+    [
+        (0, 1),
+        (1, 0),
+        (-1, 1),
+        (1, -1),
+        (True, 1),
+        (1, False),
+        (1.5, 1),
+        (1, 1.5),
+    ],
+)
+def test_music_queue_rejects_non_positive_or_non_integer_limits(
+    max_workers,
+    max_pending,
+):
+    with pytest.raises(ValueError):
+        MusicTaskQueue(max_workers=max_workers, max_pending=max_pending)
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    [True, -1, float("nan"), float("inf"), "1"],
+)
+def test_music_queue_shutdown_rejects_invalid_timeout_before_state_change(timeout):
+    queue = MusicTaskQueue(max_workers=1, max_pending=1)
+
+    with pytest.raises(ValueError, match="wait_timeout"):
+        queue.shutdown(timeout)
+
+    assert queue._shutdown is False
+
+
+@pytest.mark.parametrize("timeout", [True, -1, float("nan"), float("inf"), "1"])
+def test_music_queue_wait_for_shutdown_rejects_invalid_timeout(timeout):
+    queue = MusicTaskQueue(max_workers=1, max_pending=1)
+
+    with pytest.raises(ValueError, match="wait_timeout"):
+        queue.wait_for_shutdown(timeout)
+
+    assert queue._shutdown is False
+
+
+def test_music_task_queue_class_is_pickle_resolvable_from_canonical_module():
+    restored = pickle.loads(pickle.dumps(MusicTaskQueue))
+
+    assert restored is MusicTaskQueue
+    assert MusicTaskQueue.__module__ == "music.infrastructure.task_queue"

@@ -31,7 +31,11 @@ class SQLiteHistoryStore:
         max_messages: int = 30,
         timeout: float = 5.0,
     ) -> None:
-        if not isinstance(max_messages, int) or isinstance(max_messages, bool) or max_messages < 1:
+        if (
+            not isinstance(max_messages, int)
+            or isinstance(max_messages, bool)
+            or max_messages < 1
+        ):
             raise ValueError("max_messages должен быть положительным целым числом.")
         if timeout <= 0:
             raise ValueError("timeout должен быть положительным числом.")
@@ -182,7 +186,9 @@ class SQLiteHistoryStore:
             except ValueError:
                 valid = False
             if not valid:
-                raise ValueError("Для пользовательской памяти нужен положительный Telegram ID.")
+                raise ValueError(
+                    "Для пользовательской памяти нужен положительный Telegram ID."
+                )
         return scope_type, normalized_id
 
     @staticmethod
@@ -193,7 +199,11 @@ class SQLiteHistoryStore:
         importance: int,
         source_message_id: int | None,
     ) -> None:
-        if not isinstance(memory_key, str) or not memory_key.strip() or len(memory_key) > 120:
+        if (
+            not isinstance(memory_key, str)
+            or not memory_key.strip()
+            or len(memory_key) > 120
+        ):
             raise ValueError("memory_key должен содержать от 1 до 120 символов.")
         if not isinstance(category, str) or not category.strip() or len(category) > 64:
             raise ValueError("category должен содержать от 1 до 64 символов.")
@@ -210,7 +220,9 @@ class SQLiteHistoryStore:
             or isinstance(source_message_id, bool)
             or source_message_id < 1
         ):
-            raise ValueError("source_message_id должен быть положительным целым числом.")
+            raise ValueError(
+                "source_message_id должен быть положительным целым числом."
+            )
 
     @staticmethod
     def _row_to_memory(row: sqlite3.Row) -> dict:
@@ -407,8 +419,16 @@ class SQLiteHistoryStore:
                 "id": row["id"],
                 "role": row["role"],
                 "content": row["content"],
-                **({"author_id": row["author_id"]} if row["author_id"] is not None else {}),
-                **({"author_name": row["author_name"]} if row["author_name"] is not None else {}),
+                **(
+                    {"author_id": row["author_id"]}
+                    if row["author_id"] is not None
+                    else {}
+                ),
+                **(
+                    {"author_name": row["author_name"]}
+                    if row["author_name"] is not None
+                    else {}
+                ),
                 "created_at": row["created_at"],
             }
             for row in rows
@@ -559,7 +579,9 @@ class SQLiteHistoryStore:
             or isinstance(through_message_id, bool)
             or through_message_id < 1
         ):
-            raise ValueError("through_message_id должен быть положительным целым числом.")
+            raise ValueError(
+                "through_message_id должен быть положительным целым числом."
+            )
         timestamp = self._timestamp()
         with self._connection() as connection:
             cursor = connection.execute(
@@ -615,13 +637,17 @@ class SQLiteHistoryStore:
             or isinstance(through_message_id, bool)
             or through_message_id < 1
         ):
-            raise ValueError("through_message_id должен быть положительным целым числом.")
+            raise ValueError(
+                "through_message_id должен быть положительным целым числом."
+            )
         if expected_generation is not None and (
             not isinstance(expected_generation, int)
             or isinstance(expected_generation, bool)
             or expected_generation < 0
         ):
-            raise ValueError("expected_generation должен быть неотрицательным целым числом.")
+            raise ValueError(
+                "expected_generation должен быть неотрицательным целым числом."
+            )
         normalized_memories = []
         for item in memories or []:
             if not isinstance(item, dict):
@@ -634,7 +660,12 @@ class SQLiteHistoryStore:
                 memory_key, category, memory_content, importance, through_message_id
             )
             normalized_memories.append(
-                (memory_key.strip(), category.strip(), memory_content.strip(), importance)
+                (
+                    memory_key.strip(),
+                    category.strip(),
+                    memory_content.strip(),
+                    importance,
+                )
             )
 
         timestamp = self._timestamp()
@@ -652,7 +683,9 @@ class SQLiteHistoryStore:
                     (normalized_chat_id,),
                 ).fetchone()
                 current_generation = (
-                    int(generation_row["generation"]) if generation_row is not None else 0
+                    int(generation_row["generation"])
+                    if generation_row is not None
+                    else 0
                 )
                 if current_generation != expected_generation:
                     return False
@@ -704,8 +737,15 @@ class SQLiteHistoryStore:
                         updated_at = excluded.updated_at
                     """,
                     (
-                        scope_type, scope_id, memory_key, category, memory_content,
-                        importance, through_message_id, timestamp, timestamp,
+                        scope_type,
+                        scope_id,
+                        memory_key,
+                        category,
+                        memory_content,
+                        importance,
+                        through_message_id,
+                        timestamp,
+                        timestamp,
                     ),
                 )
             if normalized_memories:
@@ -721,7 +761,10 @@ class SQLiteHistoryStore:
                       )
                     """,
                     (
-                        scope_type, scope_id, scope_type, scope_id,
+                        scope_type,
+                        scope_id,
+                        scope_type,
+                        scope_id,
                         self.MAX_MEMORIES_PER_SCOPE,
                     ),
                 )
@@ -776,12 +819,16 @@ class SQLiteHistoryStore:
             connection.execute(
                 "DELETE FROM chat_messages WHERE chat_id = ?"
                 + (" AND author_id = ?" if is_group_chat else ""),
-                (normalized_chat_id, actor_id) if is_group_chat else (normalized_chat_id,),
+                (normalized_chat_id, actor_id)
+                if is_group_chat
+                else (normalized_chat_id,),
             )
             connection.execute(
                 "DELETE FROM archived_chat_messages WHERE chat_id = ?"
                 + (" AND author_id = ?" if is_group_chat else ""),
-                (normalized_chat_id, actor_id) if is_group_chat else (normalized_chat_id,),
+                (normalized_chat_id, actor_id)
+                if is_group_chat
+                else (normalized_chat_id,),
             )
 
             # Group summaries and memories are shared by design. A group reset

@@ -20,9 +20,7 @@ _instance_lock = RLock()
 def set_current_user(user_id: int | None):
     """Set the context-local user ID, normalizing invalid IDs to None."""
     valid_user = (
-        isinstance(user_id, int)
-        and not isinstance(user_id, bool)
-        and user_id > 0
+        isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0
     )
     return _current_user_id.set(user_id if valid_user else None)
 
@@ -49,6 +47,7 @@ class RuntimeMetrics:
             database_path = path
         if database_path is None:
             from config import DATABASE_PATH
+
             database_path = DATABASE_PATH
         self.store = SQLiteRuntimeMetricsStore(database_path)
 
@@ -63,9 +62,7 @@ class RuntimeMetrics:
     @staticmethod
     def _valid_user_id(user_id: int | None) -> bool:
         return (
-            isinstance(user_id, int)
-            and not isinstance(user_id, bool)
-            and user_id > 0
+            isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0
         )
 
     @classmethod
@@ -73,13 +70,16 @@ class RuntimeMetrics:
         if not cls._valid_user_id(user_id):
             return False
         from config import ADMIN_IDS
+
         return user_id in ADMIN_IDS
 
     def record_user_request(self, user_id: int | None = None) -> None:
         """Count one incoming request, separating administrators from users."""
         is_admin = self._is_admin_user(user_id)
         normalized_user_id = user_id if self._valid_user_id(user_id) else None
-        self.store.record_user_request(normalized_user_id, self._now(), is_admin=is_admin)
+        self.store.record_user_request(
+            normalized_user_id, self._now(), is_admin=is_admin
+        )
 
     def record_request(
         self,
@@ -111,9 +111,7 @@ class RuntimeMetrics:
     ) -> None:
         """Record a non-AI product feature outcome for daily reporting."""
         is_admin = self._is_admin_user(user_id)
-        normalized_user_id = (
-            user_id if self._valid_user_id(user_id) else None
-        )
+        normalized_user_id = user_id if self._valid_user_id(user_id) else None
         self.store.record_feature_event(
             feature=feature,
             is_error=is_error,
@@ -122,13 +120,23 @@ class RuntimeMetrics:
             is_admin=is_admin,
         )
 
-    def record_usage(self, model: str | None, usage: Any, user_id: int | None = None, usage_type: str = "unknown") -> None:
+    def record_usage(
+        self,
+        model: str | None,
+        usage: Any,
+        user_id: int | None = None,
+        usage_type: str = "unknown",
+    ) -> None:
         """Persist token usage in separate user and administrator aggregates."""
         if usage is None:
             return
 
         def read(name):
-            value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+            value = (
+                usage.get(name)
+                if isinstance(usage, dict)
+                else getattr(usage, name, None)
+            )
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return 0
             try:
@@ -188,12 +196,14 @@ class RuntimeMetrics:
             if isinstance(raw_status, int) and not isinstance(raw_status, bool)
             else None
         )
-        self.store.record_error({
-            "at": self._now().isoformat(),
-            "model": str(model or "unknown")[:80],
-            "error_type": type(exc).__name__[:48],
-            "status_code": status_code,
-        })
+        self.store.record_error(
+            {
+                "at": self._now().isoformat(),
+                "model": str(model or "unknown")[:80],
+                "error_type": type(exc).__name__[:48],
+                "status_code": status_code,
+            }
+        )
 
     def record_rate_limits(self, headers) -> None:
         """Persist only the recognized rate-limit response headers, bounded for safe storage."""

@@ -52,7 +52,8 @@ class LyricsUIState:
         current = self._clock() if now is None else now
         with self._lock:
             expired = [
-                cache_key for cache_key, last_access in self.access.items()
+                cache_key
+                for cache_key, last_access in self.access.items()
                 if current - last_access >= self.ttl_seconds
             ]
             for cache_key in expired:
@@ -143,6 +144,7 @@ class LyricsUIState:
                 self.active_tracks[scope_key] = str(track_id)
             self.prune()
 
+
 def split_lyrics_pages(text: str, max_chars: int = LYRICS_PAGE_MAX_CHARS) -> list[str]:
     """Split supplied text at paragraph/line/word boundaries."""
     if not isinstance(text, str) or max_chars <= 0:
@@ -173,7 +175,9 @@ def split_lyrics_pages(text: str, max_chars: int = LYRICS_PAGE_MAX_CHARS) -> lis
             for sentence in re.split(r"(?<=[.!?…])\s+", piece)
             if sentence.strip()
         ]
-        if len(sentences) > 1 and all(len(sentence) <= max_chars for sentence in sentences):
+        if len(sentences) > 1 and all(
+            len(sentence) <= max_chars for sentence in sentences
+        ):
             for sentence in sentences:
                 add_piece(sentence, separator=" ")
             return
@@ -184,7 +188,7 @@ def split_lyrics_pages(text: str, max_chars: int = LYRICS_PAGE_MAX_CHARS) -> lis
                     pages.append(fragment)
                     fragment = ""
                 for offset in range(0, len(word), max_chars):
-                    part = word[offset:offset + max_chars]
+                    part = word[offset : offset + max_chars]
                     if len(part) == max_chars:
                         pages.append(part)
                     else:
@@ -213,7 +217,3 @@ def split_lyrics_pages(text: str, max_chars: int = LYRICS_PAGE_MAX_CHARS) -> lis
         pages.append(current)
     return pages
 
-
-def format_lyrics_page(pages: list[str], page_index: int) -> str:
-    """Render a page with its position in the supplied text."""
-    return f"Текст · Страница {page_index + 1}/{len(pages)}\n\n{pages[page_index]}"

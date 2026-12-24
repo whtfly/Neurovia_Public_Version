@@ -1,4 +1,5 @@
 """Создаёт Telegram-бота и настраивает меню пользовательских и административных команд."""
+
 import logging
 import telebot
 from telebot import apihelper, types
@@ -9,9 +10,8 @@ from security.admin.command_registry import COMMANDS
 
 logger = logging.getLogger(__name__)
 
-# pyTelegramBotAPI использует CONNECT_TIMEOUT и для отправки тела запроса.
-# Для аудиофайлов нужен увеличенный лимит; в этом клиентском пути отдельного
-# таймаута записи для загрузки нет, поэтому настройка действует на все запросы.
+# Keep ordinary Telegram API calls bounded. Large audio uploads opt into
+# their own longer timeout at the send_audio call site.
 apihelper.CONNECT_TIMEOUT = 90
 apihelper.READ_TIMEOUT = 120
 # При неоднозначном результате загрузки нельзя автоматически повторять запрос.
@@ -23,6 +23,7 @@ USER_COMMANDS = (
     types.BotCommand("reset", "Очистить историю диалога"),
     types.BotCommand("cancel", "Отменить музыкальную операцию"),
 )
+
 
 def create_bot(token: str) -> telebot.TeleBot:
     """Создаёт многопоточный Telegram-бот и подключает защиту сообщений."""
@@ -37,14 +38,20 @@ def create_bot(token: str) -> telebot.TeleBot:
     logger.info("Telegram-бот создан.")
     return bot
 
+
 def configure_bot_commands(bot: telebot.TeleBot) -> None:
     """Публикует общие команды и задаёт персональное меню для администраторов."""
     try:
-        for scope in (types.BotCommandScopeDefault(), types.BotCommandScopeAllPrivateChats(),
-                      types.BotCommandScopeAllGroupChats()):
+        for scope in (
+            types.BotCommandScopeDefault(),
+            types.BotCommandScopeAllPrivateChats(),
+            types.BotCommandScopeAllGroupChats(),
+        ):
             bot.set_my_commands(list(USER_COMMANDS), scope=scope)
         if config.ADMIN_CHAT_ID:
-            bot.set_my_commands([], scope=types.BotCommandScopeChat(chat_id=config.ADMIN_CHAT_ID))
+            bot.set_my_commands(
+                [], scope=types.BotCommandScopeChat(chat_id=config.ADMIN_CHAT_ID)
+            )
             # Telegram хранит reply-клавиатуру в состоянии чата. Незаметно удаляем старую
             # клавиатуру, а затем удаляем временное служебное сообщение.
             try:
@@ -62,14 +69,26 @@ def configure_bot_commands(bot: telebot.TeleBot) -> None:
                     "Не удалось удалить устаревшую reply-клавиатуру из административной группы.",
                     exc_info=True,
                 )
-            admin_commands = [types.BotCommand(item.name, item.description) for item in COMMANDS]
+            admin_commands = [
+                types.BotCommand(item.name, item.description) for item in COMMANDS
+            ]
             for admin_id in sorted(config.ADMIN_IDS):
-                bot.set_my_commands(admin_commands, scope=types.BotCommandScopeChatMember(
-                    chat_id=config.ADMIN_CHAT_ID, user_id=admin_id))
+                bot.set_my_commands(
+                    admin_commands,
+                    scope=types.BotCommandScopeChatMember(
+                        chat_id=config.ADMIN_CHAT_ID, user_id=admin_id
+                    ),
+                )
         try:
-            bot.set_my_description(description="Ты уверен(а) в своём решении?.", language_code="ru")
+            bot.set_my_description(
+                description="Ты уверен(а) в своём решении?.", language_code="ru"
+            )
         except Exception:
             logger.debug("Не удалось обновить описание Telegram-бота.", exc_info=True)
-        logger.info("Публичное и административное меню Telegram-команд Neurovia обновлено.")
+        logger.info(
+            "Публичное и административное меню Telegram-команд Neurovia обновлено."
+        )
     except Exception:
-        logger.exception("Не удалось обновить меню Telegram-команд. Neurovia продолжит работу.")
+        logger.exception(
+            "Не удалось обновить меню Telegram-команд. Neurovia продолжит работу."
+        )

@@ -1,4 +1,5 @@
 """Собирает показатели ресурсов процесса и системы для команд просмотра состояния."""
+
 from __future__ import annotations
 from pathlib import Path
 import psutil
@@ -8,6 +9,7 @@ from core.time_utils import format_tg_datetime
 
 MOSCOW_TZ = BOT_TZ
 
+
 def format_uptime(seconds: float) -> str:
     """Преобразует длительность работы в компактную строку дней, часов и минут."""
     total = max(0, int(seconds))
@@ -15,16 +17,6 @@ def format_uptime(seconds: float) -> str:
     hours, remainder = divmod(remainder, 3600)
     minutes, _ = divmod(remainder, 60)
     return f"{days}д {hours:02d}ч {minutes:02d}м"
-
-def _main_application_process(pid: int):
-    """Возвращает процесс с PID, переданным супервизором.
-
-    ProcessSupervisor запускает main.py напрямую через subprocess.Popen, поэтому
-    его PID уже является PID основного приложения. Поиск дочерних процессов опасен:
-    при вызове из Control Manager он может выбрать процесс Neurovia и вернуть
-    одинаковые PID и метрики для двух разных процессов.
-    """
-    return psutil.Process(int(pid))
 
 
 def resolve_process_pid(pid: int | None) -> int | None:
@@ -52,11 +44,6 @@ def _safe_process_snapshot(pid: int | None) -> tuple[str, float | None]:
         return "н/д", None
 
 
-def _safe_process_metrics(pid: int | None) -> tuple[str, str]:
-    cpu, memory_mb = _safe_process_snapshot(pid)
-    return cpu, f"{memory_mb:.0f} МБ" if memory_mb is not None else "н/д"
-
-
 def _severity(value: float, warning: float = 80, critical: float = 90) -> str | None:
     if value >= critical:
         return "CRITICAL"
@@ -64,7 +51,10 @@ def _severity(value: float, warning: float = 80, critical: float = 90) -> str | 
         return "WARNING"
     return None
 
-def collect_resource_lines(processes: list[tuple[str, int | None]]) -> tuple[list[str], list[str], list[str]]:
+
+def collect_resource_lines(
+    processes: list[tuple[str, int | None]],
+) -> tuple[list[str], list[str], list[str]]:
     """Возвращает строки ресурсов системы и процессов, а также предупреждения о порогах."""
     warnings: list[str] = []
     lines: list[str] = []
@@ -78,12 +68,18 @@ def collect_resource_lines(processes: list[tuple[str, int | None]]) -> tuple[lis
         # Критическим остаётся порог 90%, предупреждение начинаем с 88%.
         ram_state = _severity(memory.percent, warning=88, critical=90)
         disk_state = _severity(disk.percent)
-        lines.extend([
-            f"CPU системы: {cpu_percent:.0f}%",
-            f"RAM системы: {memory.used / (1024 ** 3):.1f} / {memory.total / (1024 ** 3):.1f} ГБ ({memory.percent:.0f}%)",
-            f"Диск ({disk_root}): {disk.percent:.0f}% занято",
-        ])
-        for label, state in (("Высокая загрузка CPU", cpu_state), ("Высокое использование RAM", ram_state), ("Мало свободного места на диске", disk_state)):
+        lines.extend(
+            [
+                f"CPU системы: {cpu_percent:.0f}%",
+                f"RAM системы: {memory.used / (1024**3):.1f} / {memory.total / (1024**3):.1f} ГБ ({memory.percent:.0f}%)",
+                f"Диск ({disk_root}): {disk.percent:.0f}% занято",
+            ]
+        )
+        for label, state in (
+            ("Высокая загрузка CPU", cpu_state),
+            ("Высокое использование RAM", ram_state),
+            ("Мало свободного места на диске", disk_state),
+        ):
             if state:
                 warnings.append(f"{state}: {label}")
     except (psutil.Error, OSError):
@@ -105,8 +101,11 @@ def collect_resource_lines(processes: list[tuple[str, int | None]]) -> tuple[lis
             warnings.append(
                 f"WARNING: Neurovia использует много памяти ({memory_mb:.0f} МБ; порог 300 МБ)"
             )
-        process_lines.append(f"• {label} (PID {actual_pid}): CPU {cpu} | RAM {memory_label}")
+        process_lines.append(
+            f"• {label} (PID {actual_pid}): CPU {cpu} | RAM {memory_label}"
+        )
     return lines, process_lines, warnings
+
 
 def local_timestamp() -> str:
     """Возвращает стабильную временную метку в часовом поясе бота независимо от имени зоны в Windows."""

@@ -12,62 +12,147 @@ class RoleRouter:
     """Select a response role without spending a separate Groq request."""
 
     _RULES = (
-        ("math_tutor", re.compile(
-            r"\b(математик\w*|уравнен\w*|дискриминант\w*|"
-            r"производн\w*|интеграл\w*|квадратн\w* корн\w*|"
-            r"реши\s+(?:пример|задач|уравнен)|"
-            r"вычисли|найди\s+(?:значение|корн\w*))\b", re.I)),
-        ("coder", re.compile(
-            r"\b(python|питон|javascript|typescript|sql|код\w*|"
-            r"программир\w*|программ\w*|traceback|стектрейс|"
-            r"ошибк\w* в коде|функци\w* в python|"
-            r"класс\w* в python|api|рефактор\w*)\b", re.I)),
-        ("physics_tutor", re.compile(
-            r"\b(физик\w*|скорост\w*|ускорен\w*|сил\w* тяжест\w*|"
-            r"ньютон\w*|электрическ\w* ток|напряжен\w*|"
-            r"сопротивлен\w*|механик\w*)\b", re.I)),
-        ("chem_tutor", re.compile(
-            r"\b(хими\w*|реакци\w*|валентност\w*|молекул\w*|"
-            r"атом\w*|окислен\w*|формул\w* веществ\w*)\b", re.I)),
-        ("bio_tutor", re.compile(
-            r"\b(биологи\w*|клетк\w*|днк|рнк|организм\w*|"
-            r"эволюци\w*|фотосинтез\w*)\b", re.I)),
-        ("history_tutor", re.compile(
-            r"\b(истори\w*|войн\w*|революци\w*|импери\w*|"
-            r"историческ\w* событи\w*)\b", re.I)),
-        ("geo_tutor", re.compile(
-            r"\b(географи\w*|климат\w*|материк\w*|"
-            r"океан\w*|столиц\w*|географическ\w*)\b", re.I)),
-        ("social_tutor", re.compile(
-            r"\b(обществознани\w*|социологи\w*|государств\w*|"
-            r"политическ\w* систем\w*|социальн\w* институт\w*)\b", re.I)),
-        ("translator", re.compile(
-            r"\b(переведи|перевод\w*|как будет по[- ]английски|"
-            r"переведи на (?:английский|русский|немецкий|французский))\b", re.I)),
-        ("eng_tutor", re.compile(
-            r"\b(английск\w* язык|english|грамматик\w* английск\w*|"
-            r"времена в английском|практика английского)\b", re.I)),
-        ("rus_tutor", re.compile(
-            r"\b(орфографи\w*|пунктуаци\w*|грамматик\w* русского|"
-            r"разбор предложени\w*|запят\w*|правописани\w*)\b", re.I)),
-        ("comedian", re.compile(
-            r"\b(расскажи анекдот|пошути|придумай шутк\w*|"
-            r"смешн\w* шутк\w*|рассмеши)\b", re.I)),
-        ("storyteller", re.compile(
-            r"\b(расскажи сказк\w*|придумай истор\w*|"
-            r"напиши рассказ|сочини рассказ|хоррор-истори\w*)\b", re.I)),
-        ("writer", re.compile(
-            r"\b(напиши текст|составь письм\w*|напиши пост|"
-            r"перепиши текст|отредактируй|сформулируй)\b", re.I)),
-        ("philosopher", re.compile(
-            r"\b(философ\w*|смысл жизни|свободн\w* вол\w*|"
-            r"моральн\w* дилемм\w*)\b", re.I)),
-        ("psychologist", re.compile(
-            r"\b(мне тревожно|мне страшно|поговори со мной|"
-            r"мне плохо|я переживаю|психологическ\w* поддержк\w*)\b", re.I)),
-        ("coach", re.compile(
-            r"\b(составь план|помоги организовать|как не откладывать|"
-            r"мотивируй|поставить цель)\b", re.I)),
+        (
+            "math_tutor",
+            re.compile(
+                r"\b(математик\w*|уравнен\w*|дискриминант\w*|"
+                r"производн\w*|интеграл\w*|квадратн\w* корн\w*|"
+                r"реши\s+(?:пример|задач|уравнен)|"
+                r"вычисли|найди\s+(?:значение|корн\w*))\b",
+                re.I,
+            ),
+        ),
+        (
+            "coder",
+            re.compile(
+                r"\b(python|питон|javascript|typescript|sql|код\w*|"
+                r"программир\w*|программ\w*|traceback|стектрейс|"
+                r"ошибк\w* в коде|функци\w* в python|"
+                r"класс\w* в python|api|рефактор\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "physics_tutor",
+            re.compile(
+                r"\b(физик\w*|скорост\w*|ускорен\w*|сил\w* тяжест\w*|"
+                r"ньютон\w*|электрическ\w* ток|напряжен\w*|"
+                r"сопротивлен\w*|механик\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "chem_tutor",
+            re.compile(
+                r"\b(хими\w*|реакци\w*|валентност\w*|молекул\w*|"
+                r"атом\w*|окислен\w*|формул\w* веществ\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "bio_tutor",
+            re.compile(
+                r"\b(биологи\w*|клетк\w*|днк|рнк|организм\w*|"
+                r"эволюци\w*|фотосинтез\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "history_tutor",
+            re.compile(
+                r"\b(истори\w*|войн\w*|революци\w*|импери\w*|"
+                r"историческ\w* событи\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "geo_tutor",
+            re.compile(
+                r"\b(географи\w*|климат\w*|материк\w*|"
+                r"океан\w*|столиц\w*|географическ\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "social_tutor",
+            re.compile(
+                r"\b(обществознани\w*|социологи\w*|государств\w*|"
+                r"политическ\w* систем\w*|социальн\w* институт\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "translator",
+            re.compile(
+                r"\b(переведи|перевод\w*|как будет по[- ]английски|"
+                r"переведи на (?:английский|русский|немецкий|французский))\b",
+                re.I,
+            ),
+        ),
+        (
+            "eng_tutor",
+            re.compile(
+                r"\b(английск\w* язык|english|грамматик\w* английск\w*|"
+                r"времена в английском|практика английского)\b",
+                re.I,
+            ),
+        ),
+        (
+            "rus_tutor",
+            re.compile(
+                r"\b(орфографи\w*|пунктуаци\w*|грамматик\w* русского|"
+                r"разбор предложени\w*|запят\w*|правописани\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "comedian",
+            re.compile(
+                r"\b(расскажи анекдот|пошути|придумай шутк\w*|"
+                r"смешн\w* шутк\w*|рассмеши)\b",
+                re.I,
+            ),
+        ),
+        (
+            "storyteller",
+            re.compile(
+                r"\b(расскажи сказк\w*|придумай истор\w*|"
+                r"напиши рассказ|сочини рассказ|хоррор-истори\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "writer",
+            re.compile(
+                r"\b(напиши текст|составь письм\w*|напиши пост|"
+                r"перепиши текст|отредактируй|сформулируй)\b",
+                re.I,
+            ),
+        ),
+        (
+            "philosopher",
+            re.compile(
+                r"\b(философ\w*|смысл жизни|свободн\w* вол\w*|"
+                r"моральн\w* дилемм\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "psychologist",
+            re.compile(
+                r"\b(мне тревожно|мне страшно|поговори со мной|"
+                r"мне плохо|я переживаю|психологическ\w* поддержк\w*)\b",
+                re.I,
+            ),
+        ),
+        (
+            "coach",
+            re.compile(
+                r"\b(составь план|помоги организовать|как не откладывать|"
+                r"мотивируй|поставить цель)\b",
+                re.I,
+            ),
+        ),
     )
 
     _MUSIC_LOOKUP = re.compile(
@@ -144,9 +229,8 @@ class RoleRouter:
         has_music_action = bool(cls._MUSIC_ACTION.search(value))
         has_music_object = bool(cls._MUSIC_OBJECT.search(value))
         has_music_reference = bool(cls._MUSIC_REFERENCE.search(value))
-        refers_to_previous_music = (
-            has_music_reference
-            and bool(cls._MUSIC_OBJECT.search(previous_context or ""))
+        refers_to_previous_music = has_music_reference and bool(
+            cls._MUSIC_OBJECT.search(previous_context or "")
         )
         refers_to_recent_song = has_recent_song and has_music_reference
 
@@ -156,11 +240,7 @@ class RoleRouter:
         # earlier in the conversation.
         if cls._MUSIC_LOOKUP.search(value) or (
             has_music_action
-            and (
-                has_music_object
-                or refers_to_previous_music
-                or refers_to_recent_song
-            )
+            and (has_music_object or refers_to_previous_music or refers_to_recent_song)
         ):
             return "music_downloader"
 
@@ -179,8 +259,12 @@ class RoleRouter:
             if pattern.search(value):
                 return role
 
-        if re.search(r"\b(объясни|расскажи|что такое|почему|как работает|"
-                     r"в чём разница|в чем разница)\b", value, re.I):
+        if re.search(
+            r"\b(объясни|расскажи|что такое|почему|как работает|"
+            r"в чём разница|в чем разница)\b",
+            value,
+            re.I,
+        ):
             return "expert"
 
         return "friend"

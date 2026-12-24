@@ -8,6 +8,7 @@ from collections.abc import Callable
 from telebot import types
 
 import config
+from core.request_context import get_current_admission_context
 from handlers.common import log_incoming, process_ai_message
 from handlers.keyboards import (
     HELP_BUTTON,
@@ -52,11 +53,7 @@ def _user_label(user) -> str:
 
 
 def _valid_actor_id(value) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and value > 0
-    )
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _clear_input_mode(music_pending: ModeManager, chat_id: int, actor_id) -> None:
@@ -174,9 +171,7 @@ def register_user_handlers(
 
     # Кнопка помощи.
     @bot.message_handler(commands=["help"])
-    @bot.message_handler(
-        func=lambda message: message.text in {HELP_BUTTON, "Помощь"}
-    )
+    @bot.message_handler(func=lambda message: message.text in {HELP_BUTTON, "Помощь"})
     def help_button(message):
         actor_id = getattr(getattr(message, "from_user", None), "id", None)
         _clear_input_mode(music_pending, message.chat.id, actor_id)
@@ -259,10 +254,7 @@ def register_user_handlers(
         prompt = f"Расскажи шутку на тему: {topic}."
 
         if recent_jokes:
-            prompt += (
-                " Не повторяй недавние шутки:\n"
-                + "\n".join(recent_jokes)
-            )
+            prompt += " Не повторяй недавние шутки:\n" + "\n".join(recent_jokes)
 
         process_ai_message(
             bot,
@@ -280,6 +272,7 @@ def register_user_handlers(
             on_admitted=lambda: user_logger.info(
                 log_incoming(message, "нажатие кнопки «Расскажи шутку»")
             ),
+            admission_context=get_current_admission_context(),
         )
 
     # Сброс памяти.
@@ -394,7 +387,10 @@ def register_user_handlers(
                     error_code = getattr(exc, "error_code", None)
                     description = str(getattr(exc, "description", exc))
 
-                    if error_code == 403 and "blocked by the user" in description.lower():
+                    if (
+                        error_code == 403
+                        and "blocked by the user" in description.lower()
+                    ):
                         logger.warning(
                             "Не удалось отправить уведомление о блокировке %s: "
                             "получатель ADMIN_CHAT_ID (%s) заблокировал бота. "
@@ -438,7 +434,10 @@ def register_user_handlers(
                     error_code = getattr(exc, "error_code", None)
                     description = str(getattr(exc, "description", exc))
 
-                    if error_code == 403 and "blocked by the user" in description.lower():
+                    if (
+                        error_code == 403
+                        and "blocked by the user" in description.lower()
+                    ):
                         logger.warning(
                             "Не удалось отправить уведомление о разблокировке %s: "
                             "получатель ADMIN_CHAT_ID (%s) заблокировал бота.",

@@ -19,13 +19,28 @@ message_id_var = contextvars.ContextVar("neurovia_message_id", default="-")
 user_id_var = contextvars.ContextVar("neurovia_user_id", default="-")
 session_id_var = contextvars.ContextVar("neurovia_session_id", default="-")
 request_started_var = contextvars.ContextVar("neurovia_request_started", default=None)
-request_rejected_var = contextvars.ContextVar("neurovia_request_rejected", default=False)
+request_rejected_var = contextvars.ContextVar(
+    "neurovia_request_rejected", default=False
+)
 deferred_actions_var = contextvars.ContextVar("neurovia_deferred_actions", default=None)
+admission_context_var = contextvars.ContextVar(
+    "neurovia_admission_context", default=None
+)
 
 _update_admission_handler = None
 _update_pre_admission_handler = None
 
 _COMMAND_ADDRESS_RE = re.compile(r"^/[A-Za-z0-9_]+@([A-Za-z0-9_]+)(?:\s|$)")
+
+
+def get_current_admission_context():
+    """Return the AdmissionContext bound to the current Telegram update."""
+    return admission_context_var.get()
+
+
+def set_current_admission_context(context):
+    """Bind the current update's AdmissionContext and return its reset token."""
+    return admission_context_var.set(context)
 
 
 def set_update_admission_handler(handler) -> None:
@@ -113,10 +128,20 @@ def request_context(update):
         request_started_var.set(time.perf_counter()),
         request_rejected_var.set(False),
         deferred_actions_var.set([]),
+        admission_context_var.set(None),
     )
     try:
         yield
     finally:
+        admission_context = admission_context_var.get()
+        if admission_context is not None:
+            try:
+                admission_context.release(admission_context.request_guard)
+            except Exception:
+                logging.getLogger("telegram.admission").exception(
+                    "admission.context_release_failed"
+                )
+        admission_context_var.reset(tokens[8])
         deferred_actions_var.reset(tokens[7])
         request_rejected_var.reset(tokens[6])
         request_started_var.reset(tokens[5])
@@ -158,9 +183,7 @@ def flush_deferred_actions() -> None:
         try:
             action()
         except Exception:
-            logging.getLogger("telegram.admission").exception(
-                "deferred_action.failed"
-            )
+            logging.getLogger("telegram.admission").exception("deferred_action.failed")
 
 
 def discard_deferred_actions(*, preserve_on_rejection: bool = False) -> None:
@@ -229,10 +252,9 @@ def wrap_bot_handler_registration(bot) -> None:
                         with request_context(update):
                             if is_new_context:
                                 preview = _get_update_preview(update)
-                                input_text = (
-                                    _get_update_value(update, "text")
-                                    or _get_update_value(update, "caption")
-                                )
+                                input_text = _get_update_value(
+                                    update, "text"
+                                ) or _get_update_value(update, "caption")
                                 input_len = (
                                     len(input_text)
                                     if isinstance(input_text, str)
@@ -245,12 +267,15 @@ def wrap_bot_handler_registration(bot) -> None:
                                     input_len,
                                 )
                                 try:
-                                    if _is_command_addressed_to_another_bot(update):
+                                    if (
+                                        _update_pre_admission_handler is None
+                                        and _is_command_addressed_to_another_bot(update)
+                                    ):
                                         logging.getLogger("telegram.admission").debug(
                                             "update.ignored_other_bot_command | command=%s",
-                                            str(_get_update_value(update, "text")).split(
-                                                maxsplit=1
-                                            )[0][:64],
+                                            str(
+                                                _get_update_value(update, "text")
+                                            ).split(maxsplit=1)[0][:64],
                                         )
                                         discard_deferred_actions()
                                         return None
@@ -320,7 +345,11 @@ def wrap_bot_handler_registration(bot) -> None:
                             except Exception:
                                 logging.getLogger("telegram.handler").exception(
                                     "handler.failed | handler=%s update_type=%s",
-                                    getattr(callback, "__qualname__", callback.__class__.__name__),
+                                    getattr(
+                                        callback,
+                                        "__qualname__",
+                                        callback.__class__.__name__,
+                                    ),
                                     type(update).__name__,
                                 )
                                 raise

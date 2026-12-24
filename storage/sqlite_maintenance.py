@@ -11,7 +11,9 @@ from storage.sqlite_connection import connect_database
 logger = logging.getLogger(__name__)
 
 
-def maintain_database(database_path: str | Path, *, incremental_vacuum: bool = False) -> bool:
+def maintain_database(
+    database_path: str | Path, *, incremental_vacuum: bool = False
+) -> bool:
     """Оптимизирует базу без активных операций и очищает WAL после завершения записей."""
     path = Path(database_path)
     if not path.exists():
@@ -26,9 +28,7 @@ def maintain_database(database_path: str | Path, *, incremental_vacuum: bool = F
         connection.execute("PRAGMA optimize")
         if incremental_vacuum:
             connection.execute("PRAGMA incremental_vacuum(1000)")
-        checkpoint = connection.execute(
-            "PRAGMA wal_checkpoint(TRUNCATE)"
-        ).fetchone()
+        checkpoint = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         if checkpoint is not None and int(checkpoint[0]) != 0:
             passive_checkpoint = connection.execute(
                 "PRAGMA wal_checkpoint(PASSIVE)"
@@ -40,9 +40,8 @@ def maintain_database(database_path: str | Path, *, incremental_vacuum: bool = F
                 )
                 return False
             busy, log_frames, checkpointed_frames = map(int, passive_checkpoint)
-            fully_checkpointed = (
-                busy == 0
-                and (log_frames < 0 or checkpointed_frames >= log_frames)
+            fully_checkpointed = busy == 0 and (
+                log_frames < 0 or checkpointed_frames >= log_frames
             )
             logger.warning(
                 "[SQLITE][MAINTENANCE] truncate checkpoint busy; "

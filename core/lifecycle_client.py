@@ -29,7 +29,12 @@ def extract_lifecycle_credentials() -> tuple[str, str] | None:
 class LifecycleClient:
     """Принимает разрешённые команды управления жизненным циклом от локального контроллера."""
 
-    def __init__(self, shutdown_callback, maintenance_callback=None, connect_timeout: float = 20.0) -> None:
+    def __init__(
+        self,
+        shutdown_callback,
+        maintenance_callback=None,
+        connect_timeout: float = 20.0,
+    ) -> None:
         self._shutdown_callback = shutdown_callback
         self._maintenance_callback = maintenance_callback
         self._connect_timeout = connect_timeout
@@ -102,7 +107,9 @@ class LifecycleClient:
                     request = connection.recv()
                 except (EOFError, OSError):
                     if not self._stop_event.is_set():
-                        logger.warning("Process manager connection was lost; shutting down Neurovia.")
+                        logger.warning(
+                            "Process manager connection was lost; shutting down Neurovia."
+                        )
                         self._request_shutdown()
                     return
 
@@ -120,12 +127,14 @@ class LifecycleClient:
                     except Exception:
                         logger.exception("Could not change Neurovia maintenance mode.")
                     try:
-                        connection.send({
-                            "type": "maintenance_ack",
-                            "request_id": request.get("request_id"),
-                            "enabled": enabled,
-                            "success": succeeded,
-                        })
+                        connection.send(
+                            {
+                                "type": "maintenance_ack",
+                                "request_id": request.get("request_id"),
+                                "enabled": enabled,
+                                "success": succeeded,
+                            }
+                        )
                     except (EOFError, OSError):
                         logger.warning("Could not acknowledge maintenance mode change.")
                         return

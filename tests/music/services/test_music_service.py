@@ -8,27 +8,33 @@ import pytest
 from unittest.mock import patch
 
 import config
-from services.music_service import MusicService
+from music.bootstrap.runtime import MusicService
 
 
 @pytest.fixture(autouse=True)
 def disable_shared_music_cache(monkeypatch):
-    # Provider unit tests must not share persistent search results or call
-    # the live YouTube Data API unless a test explicitly opts in.
+    # Provider unit tests must not share persistent search results or make
+    # live provider requests unless a test explicitly opts in.
     monkeypatch.setattr(config, "MUSIC_CACHE_ENABLED", False, raising=False)
-    monkeypatch.setattr(config, "YOUTUBE_API_KEY", None, raising=False)
-    from services import music_service as music_module
+    import music.bootstrap.runtime as music_module
+    from music.infrastructure import provider_runtime
+
+    for breaker in provider_runtime._PROVIDER_CIRCUIT_BREAKERS.values():
+        with breaker._lock:
+            breaker._failures.clear()
+            breaker._open_until = 0.0
+            breaker._state = provider_runtime.CircuitState.CLOSED
+            breaker._probe_started_at = None
 
     for limiter in (
         music_module._YOUTUBE_RATE_LIMITER,
         music_module._SOUNDCLOUD_RATE_LIMITER,
-        music_module._YOUTUBE_STATS_RATE_LIMITER,
     ):
         monkeypatch.setattr(limiter, "_next_allowed_at", 0.0)
 
 
 def test_yt_dlp_log_sanitizer_redacts_source_urls():
-    from services.music_service import _YtDlpLogger
+    from music.bootstrap.runtime import _YtDlpLogger
 
     message = "Download failed: https://example.com/audio?token=secret"
     sanitized = _YtDlpLogger._sanitize(message)
@@ -38,26 +44,34 @@ def test_yt_dlp_log_sanitizer_redacts_source_urls():
 
 
 def test_provider_titles_recover_artist_for_youtube_and_soundcloud():
-    youtube = MusicService._normalise_provider_track_identity({
-        "title": "L3ntxr - ShadowFiend",
-        "artist": None,
-        "source": "YouTube",
-    })
-    soundcloud = MusicService._normalise_provider_track_identity({
-        "title": "Mimimamumu мимимамуму „Я трахал суку, ей было 40“",
-        "artist": None,
-        "source": "SoundCloud",
-    })
-    joined_hyphen = MusicService._normalise_provider_track_identity({
-        "title": "M0rry$-Ando Flama🔥",
-        "artist": None,
-        "source": "YouTube",
-    })
-    provider_label = MusicService._normalise_provider_track_identity({
-        "title": "Artist - Song Title",
-        "artist": "YouTube",
-        "source": "YouTube",
-    })
+    youtube = MusicService._normalise_provider_track_identity(
+        {
+            "title": "L3ntxr - ShadowFiend",
+            "artist": None,
+            "source": "YouTube",
+        }
+    )
+    soundcloud = MusicService._normalise_provider_track_identity(
+        {
+            "title": "Mimimamumu мимимамуму „Я трахал суку, ей было 40“",
+            "artist": None,
+            "source": "SoundCloud",
+        }
+    )
+    joined_hyphen = MusicService._normalise_provider_track_identity(
+        {
+            "title": "M0rry$-Ando Flama🔥",
+            "artist": None,
+            "source": "YouTube",
+        }
+    )
+    provider_label = MusicService._normalise_provider_track_identity(
+        {
+            "title": "Artist - Song Title",
+            "artist": "YouTube",
+            "source": "YouTube",
+        }
+    )
 
     assert youtube["artist"] == "L3ntxr"
     assert youtube["title"] == "ShadowFiend"
@@ -71,20 +85,41 @@ def test_provider_titles_recover_artist_for_youtube_and_soundcloud():
     assert provider_label["provider_artist"] == "YouTube"
 
 
+@pytest.mark.parametrize("duration", [float("inf"), float("nan"), -1, True])
+def test_provider_candidate_discards_invalid_duration_values(duration):
+    from music.domain.models.raw_track_candidate import RawTrackCandidate
+
+    candidate = RawTrackCandidate.from_provider_entry(
+        {
+            "title": "Artist - Track",
+            "uploader": "Artist",
+            "duration": duration,
+        },
+        source="YouTube",
+        url="https://youtube.com/watch?v=track123",
+        duration=duration,
+    )
+
+    assert candidate.duration is None
+
+
 def test_ranked_provider_result_keeps_parsed_artist_for_card_and_download():
     service = MusicService()
-    service._resolve_flat_candidate_metadata = lambda results, cancel_event=None: results
-    service._enrich_youtube_metadata = lambda results, cancel_event=None: results
+    service._resolve_flat_candidate_metadata = lambda results, cancel_event=None: (
+        results
+    )
 
     try:
         results = service._rank_raw_candidates(
-            [{
-                "title": "L3ntxr - ShadowFiend",
-                "artist": None,
-                "url": "https://youtube.com/watch?v=shadowfiend123",
-                "source": "YouTube",
-                "is_flat": True,
-            }],
+            [
+                {
+                    "title": "L3ntxr - ShadowFiend",
+                    "artist": None,
+                    "url": "https://youtube.com/watch?v=shadowfiend123",
+                    "source": "YouTube",
+                    "is_flat": True,
+                }
+            ],
             "ShadowFiend",
             expected=None,
             max_results=5,
@@ -100,7 +135,7 @@ def test_ranked_provider_result_keeps_parsed_artist_for_card_and_download():
 def test_provider_rate_limiter_spaces_requests_and_observes_cancellation():
     import time
 
-    from services.music_service import _ProviderRateLimiter
+    from music.bootstrap.runtime import _ProviderRateLimiter
 
     limiter = _ProviderRateLimiter(0.08)
     assert limiter.acquire(timeout=0.5)
@@ -128,9 +163,9 @@ def test_provider_rate_limiter_spaces_requests_and_observes_cancellation():
 
 def test_candidate_search_stops_waiting_promptly_when_cancelled():
     import threading
+    from unittest.mock import Mock
     import time
     from concurrent.futures import Future
-    from unittest.mock import Mock
 
     service = MusicService()
     cancel_event = threading.Event()
@@ -164,7 +199,7 @@ def test_direct_search_stops_waiting_promptly_when_cancelled():
     service = MusicService()
     cancel_event = threading.Event()
     futures = [Future(), Future()]
-    service._search_executor.submit = Mock(side_effect=futures)
+    service._provider_io_executor.submit = Mock(side_effect=futures)
     timer = threading.Timer(0.1, cancel_event.set)
 
     try:
@@ -192,7 +227,7 @@ def test_download_capacity_wait_is_cancellable(tmp_path):
 
     try:
         timer.start()
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("yt_dlp.YoutubeDL") as mocked_ydl:
             result = service.download(
                 "https://soundcloud.com/example/track",
                 tmp_path / "track",
@@ -219,13 +254,17 @@ def test_search_uses_persistent_cache_before_calling_providers(tmp_path, monkeyp
         raising=False,
     )
     service = MusicService()
-    youtube = Mock(return_value=[{
-        "title": "Song",
-        "artist": "Artist",
-        "url": "https://youtube.com/watch?v=cache-test",
-        "source": "YouTube",
-        "track_id": "cache-test",
-    }])
+    youtube = Mock(
+        return_value=[
+            {
+                "title": "Song",
+                "artist": "Artist",
+                "url": "https://youtube.com/watch?v=cache-test",
+                "source": "YouTube",
+                "track_id": "cache-test",
+            }
+        ]
+    )
     soundcloud = Mock(return_value=[])
     service._search_youtube = youtube
     service._search_soundcloud = soundcloud
@@ -242,7 +281,7 @@ def test_search_uses_persistent_cache_before_calling_providers(tmp_path, monkeyp
 
 
 def test_download_enforces_total_elapsed_time_limit(tmp_path, monkeypatch):
-    import services.music_service as music_module
+    import music.bootstrap.runtime as music_module
 
     monkeypatch.setattr(music_module, "DOWNLOAD_TIMEOUT_SECONDS", 0.0)
     service = MusicService()
@@ -261,7 +300,7 @@ def test_download_enforces_total_elapsed_time_limit(tmp_path, monkeypatch):
             self.options["progress_hooks"][0]({"downloaded_bytes": 1})
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL", FakeYDL):
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL", FakeYDL):
             result = service.download(
                 "https://www.youtube.com/watch?v=abc12345678",
                 str(tmp_path / "download"),
@@ -277,7 +316,7 @@ def test_drm_download_error_is_treated_as_unavailable_source(tmp_path, caplog):
     output_path = tmp_path / "track"
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.download.side_effect = yt_dlp.utils.DownloadError(
                 "[soundcloud] 2205169531: This video is DRM protected"
@@ -316,7 +355,7 @@ def test_youtube_sign_in_restrictions_report_a_non_retryable_source_failure(
     failure_reasons = []
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.download.side_effect = yt_dlp.utils.DownloadError(message)
             result = service.download(
@@ -332,59 +371,82 @@ def test_youtube_sign_in_restrictions_report_a_non_retryable_source_failure(
     assert f"reason={expected_reason}" in caplog.text
 
 
+def test_search_ignores_provider_result_completed_after_shared_deadline(monkeypatch):
+    import time
+    import music.bootstrap.runtime as music_module
 
-def test_search_cancels_providers_after_shared_deadline():
-    from concurrent.futures import Future
-    from unittest.mock import Mock, patch
-
+    monkeypatch.setattr(music_module, "PROVIDER_SEARCH_TIMEOUT", 0.03)
+    monkeypatch.setattr(music_module, "PROVIDER_SEARCH_GRACE", 0.0)
     service = MusicService()
-    soundcloud_future = Future()
-    youtube_future = Future()
+    late = {
+        "title": "Late result",
+        "artist": "Artist",
+        "url": "https://soundcloud.com/artist/late-result",
+        "source": "SoundCloud",
+    }
+    timely = {
+        "title": "Timely result",
+        "artist": "Artist",
+        "url": "https://youtube.com/watch?v=timely",
+        "source": "YouTube",
+    }
 
+    def invoke(provider, method, query, limit, **kwargs):
+        if provider == "SoundCloud":
+            time.sleep(0.06)
+            return [late]
+        return [timely]
+
+    monkeypatch.setattr(service, "_invoke_provider_outcome", invoke)
     try:
-        service._search_executor.submit = Mock(
-            side_effect=[soundcloud_future, youtube_future]
-        )
-        with patch(
-            "services.music_service.wait",
-            side_effect=[
-                (set(), {soundcloud_future, youtube_future}),
-                (set(), {soundcloud_future, youtube_future}),
-                (set(), {soundcloud_future, youtube_future}),
-            ],
-        ) as mocked_wait:
-            result = service.search("some song")
-
-        assert result is None
-        from services.music_service import _music_search_retry_reserve
-        from services.text_normalization import deobfuscated_text_variants
-
-        expected_primary_budget = (
-            8
-            + 2
-            - _music_search_retry_reserve(
-                deobfuscated_text_variants("some song")[:2]
-            )
-            - 2
-        )
-        assert mocked_wait.call_count == 3
-        assert mocked_wait.call_args_list[0].kwargs["timeout"] == pytest.approx(
-            expected_primary_budget,
-            abs=0.01,
-        )
-        assert mocked_wait.call_args_list[1].kwargs["timeout"] <= expected_primary_budget
-        assert mocked_wait.call_args_list[2].kwargs["timeout"] == 2
-        assert soundcloud_future.cancelled()
-        assert youtube_future.cancelled()
+        results = service.search("Artist Timely result")
     finally:
         service.shutdown()
 
+    assert results
+    assert any(item.get("url") == timely["url"] for item in results)
+    assert all(item.get("url") != late["url"] for item in results)
+
+
+def test_search_cancels_primary_and_extension_providers_at_shared_deadline():
+    from concurrent.futures import Future
+    from unittest.mock import Mock, patch
+    import music.bootstrap.runtime as runtime_module
+
+    clock = [0.0]
+    wait_windows = []
+    futures = [Future() for _ in range(4)]
+
+    def advance_wait(pending, *, timeout, **_kwargs):
+        wait_windows.append((clock[0], timeout))
+        clock[0] += timeout
+        return set(), set(pending)
+
+    service = None
+    try:
+        with (
+            patch("time.monotonic", side_effect=lambda: clock[0]),
+            patch.object(runtime_module, "wait", side_effect=advance_wait),
+        ):
+            service = MusicService()
+            service._provider_io_executor.submit = Mock(side_effect=futures)
+            result = service.search("some song")
+
+        assert result is None
+        assert [timeout for _started, timeout in wait_windows] == pytest.approx(
+            [7.0, 4.0]
+        )
+        assert clock[0] == pytest.approx(11.0)
+        assert all(future.cancelled() for future in futures)
+    finally:
+        if service is not None:
+            service.shutdown()
 
 def test_age_restricted_youtube_search_is_skipped_without_traceback(caplog):
     service = MusicService()
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.extract_info.side_effect = yt_dlp.utils.DownloadError(
                 "ERROR: [youtube] cjibOB7qSSk: Sign in to confirm your age"
@@ -405,12 +467,12 @@ def test_age_restricted_youtube_search_is_skipped_without_traceback(caplog):
     assert "возрастным ограничением" in caplog.text
     assert "Traceback" not in caplog.text
 
-    
+
 def test_soundcloud_timeout_is_logged_without_traceback(caplog):
     service = MusicService()
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.extract_info.side_effect = yt_dlp.utils.DownloadError(
                 "ERROR: [soundcloud:search] Unable to download webpage: "
@@ -433,7 +495,7 @@ def test_soundcloud_search_uses_persistent_yt_dlp_cache(tmp_path, monkeypatch):
     service = MusicService()
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             mocked_ydl.return_value.__enter__.return_value.extract_info.return_value = {
                 "entries": [],
             }
@@ -457,7 +519,7 @@ def test_soundcloud_metadata_resolution_uses_persistent_yt_dlp_cache(
     }
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             mocked_ydl.return_value.__enter__.return_value.extract_info.return_value = {
                 "artist": "Artist",
             }
@@ -470,7 +532,7 @@ def test_soundcloud_metadata_resolution_uses_persistent_yt_dlp_cache(
 
 
 def test_yt_dlp_logger_downgrades_transient_network_errors(caplog):
-    from services.music_service import _YtDlpLogger
+    from music.bootstrap.runtime import _YtDlpLogger
 
     _YtDlpLogger().error(
         "ERROR: HTTPSConnectionPool(host='example.com'): Read timed out"
@@ -488,10 +550,9 @@ def test_yt_dlp_does_not_depend_on_remote_github_ejs_download():
         service.shutdown()
 
     assert "remote_components" not in options
-    assert options["extractor_args"]["youtube"]["player_client"] == [
-        "android_vr",
-        "web",
-    ]
+    assert options["extractor_args"]["youtube"]["player_client"] == list(
+        config.YT_DLP_PLAYER_CLIENTS
+    )
 
 
 def test_ydl_options_preserve_explicit_youtube_player_clients():
@@ -529,7 +590,7 @@ def test_provider_search_accepts_tracks_between_25_and_39_seconds(provider, url)
     }
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             mocked_ydl.return_value.__enter__.return_value.extract_info.return_value = {
                 "entries": [entry],
             }
@@ -558,8 +619,10 @@ def test_provider_query_cleaner_removes_genius_annotations(value, expected):
     assert MusicService._clean_provider_query_part(value) == expected
 
 
-def test_search_candidates_uses_clean_metadata_for_matching_without_mutating_candidate(monkeypatch):
-    from services import music_service as music_module
+def test_search_candidates_uses_clean_metadata_for_matching_without_mutating_candidate(
+    monkeypatch,
+):
+    import music.bootstrap.runtime as music_module
 
     assessed = []
     original_assess = music_module.assess_music_candidate
@@ -575,12 +638,14 @@ def test_search_candidates_uses_clean_metadata_for_matching_without_mutating_can
         "title": "Song Title (Official Video)",
     }
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "artist": "YouTube",
-            "title": "Artist - Song Title",
-            "url": "https://youtube.com/clean-metadata-match",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "artist": "YouTube",
+                "title": "Artist - Song Title",
+                "url": "https://youtube.com/clean-metadata-match",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates([candidate], max_results=5)
@@ -619,15 +684,21 @@ def test_search_candidates_clean_genius_annotations_without_ranked_cache_queries
     cache = SearchCache()
     calls = []
     service._music_cache = cache
-    service._search_youtube = lambda query, _limit, **_kwargs: calls.append(("YouTube", query)) or []
-    service._search_soundcloud = lambda query, _limit, **_kwargs: calls.append(("SoundCloud", query)) or []
+    service._search_youtube = lambda query, _limit, **_kwargs: (
+        calls.append(("YouTube", query)) or []
+    )
+    service._search_soundcloud = lambda query, _limit, **_kwargs: (
+        calls.append(("SoundCloud", query)) or []
+    )
 
     try:
         result = service.search_candidates(
-            [{
-                "artist": "Artist [Prod. by Producer]",
-                "title": "Track (Official Video)",
-            }],
+            [
+                {
+                    "artist": "Artist [Prod. by Producer]",
+                    "title": "Track (Official Video)",
+                }
+            ],
             max_results=3,
         )
     finally:
@@ -637,7 +708,9 @@ def test_search_candidates_clean_genius_annotations_without_ranked_cache_queries
     assert result is None
     assert sorted(calls) == [
         ("SoundCloud", expected_query),
+        ("SoundCloud", f"{expected_query} official audio"),
         ("YouTube", expected_query),
+        ("YouTube", f"{expected_query} official audio"),
     ]
     assert cache.queries == []
 
@@ -647,7 +720,7 @@ def test_http_403_download_error_is_logged_as_unavailable_source(tmp_path, caplo
     output_path = tmp_path / "track"
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.download.side_effect = yt_dlp.utils.DownloadError(
                 "ERROR: unable to download video data: HTTP Error 403: Forbidden"
@@ -669,44 +742,62 @@ def test_http_403_download_error_is_logged_as_unavailable_source(tmp_path, caplo
     assert "Traceback" not in caplog.text
 
 
-
-def test_search_candidates_calls_each_provider_once_per_lyric_candidate():
+def test_search_candidates_runs_primary_and_extension_for_each_candidate():
     service = MusicService()
     calls = []
 
     try:
+
         def fake_youtube(query, max_results, **_kwargs):
             calls.append(("YouTube", query))
-            return [{
-                "title": f"{query} Ночная дорога official audio",
-                "artist": "YouTube",
-                "url": f"https://youtube.com/{query.replace(' ', '-')}",
-                "source": "YouTube",
-            }]
+            return [
+                {
+                    "title": f"{query} official audio",
+                    "artist": "YouTube",
+                    "url": f"https://youtube.com/{query.replace(' ', '-')}",
+                    "source": "YouTube",
+                }
+            ]
 
         def fake_soundcloud(query, max_results, **_kwargs):
             calls.append(("SoundCloud", query))
-            return [{
-                "title": f"{query} Ночная дорога audio",
-                "artist": "SoundCloud",
-                "url": f"https://soundcloud.com/{query.replace(' ', '-')}",
-                "source": "SoundCloud",
-            }]
+            return [
+                {
+                    "title": f"{query} audio",
+                    "artist": "SoundCloud",
+                    "url": f"https://soundcloud.com/{query.replace(' ', '-')}",
+                    "source": "SoundCloud",
+                }
+            ]
 
         service._search_youtube = fake_youtube
         service._search_soundcloud = fake_soundcloud
 
-        results = service.search_candidates([
-            {"artist": "Исполнитель A", "title": "Ночная Дорога"},
-            {"artist": "Исполнитель B", "title": "Синий Ветер"},
-        ], max_results=5)
+        results = service.search_candidates(
+            [
+                {"artist": "Исполнитель A", "title": "Ночная Дорога"},
+                {"artist": "Исполнитель B", "title": "Синий Ветер"},
+            ],
+            max_results=5,
+        )
     finally:
         service.shutdown()
 
-    assert len(calls) == 4
-    assert sorted(source for source, _ in calls) == [
-        "SoundCloud", "SoundCloud", "YouTube", "YouTube"
-    ]
+    assert len(calls) == 8
+    assert sorted(calls) == sorted(
+        [
+            (source, query)
+            for artist, title in (
+                ("Исполнитель A", "Ночная Дорога"),
+                ("Исполнитель B", "Синий Ветер"),
+            )
+            for source in ("YouTube", "SoundCloud")
+            for query in (
+                f"{artist} {title}",
+                f"{artist} {title} official audio",
+            )
+        ]
+    )
     assert results
     assert {item["matched_song"] for item in results} == {
         "Исполнитель A — Ночная Дорога",
@@ -725,23 +816,25 @@ def test_search_filters_karaoke_and_instrumental_versions_unless_requested():
     explicit = MusicService._filter_unwanted_variants(tracks, "Песня караоке")
 
     assert [item["url"] for item in filtered] == ["official"]
-    assert explicit == tracks
+    assert [item["url"] for item in explicit] == ["karaoke", "official"]
 
- 
 
 def test_search_candidates_supports_one_exact_popular_track():
     service = MusicService()
     calls = []
 
     try:
+
         def fake_youtube(query, max_results, **_kwargs):
             calls.append(("YouTube", query))
-            return [{
-                "title": "Eminem - Love The Way You Lie ft. Rihanna (Official Audio)",
-                "artist": "Eminem",
-                "url": "https://youtube.com/exact-track",
-                "source": "YouTube",
-            }]
+            return [
+                {
+                    "title": "Eminem - Love The Way You Lie ft. Rihanna (Official Audio)",
+                    "artist": "Eminem",
+                    "url": "https://youtube.com/exact-track",
+                    "source": "YouTube",
+                }
+            ]
 
         def fake_soundcloud(query, max_results, **_kwargs):
             calls.append(("SoundCloud", query))
@@ -751,19 +844,25 @@ def test_search_candidates_supports_one_exact_popular_track():
         service._search_soundcloud = fake_soundcloud
 
         results = service.search_candidates(
-            [{
-                "artist": "Eminem",
-                "title": "Love The Way You Lie (feat. Rihanna)",
-            }],
+            [
+                {
+                    "artist": "Eminem",
+                    "title": "Love The Way You Lie (feat. Rihanna)",
+                }
+            ],
             max_results=5,
         )
     finally:
         service.shutdown()
 
-    assert sorted(calls) == sorted([
-        ("YouTube", "Eminem Love The Way You Lie (feat. Rihanna)"),
-        ("SoundCloud", "Eminem Love The Way You Lie (feat. Rihanna)"),
-    ])
+    base_query = "Eminem Love The Way You Lie (feat. Rihanna)"
+    assert sorted(calls) == sorted(
+        [
+            (source, query)
+            for source in ("YouTube", "SoundCloud")
+            for query in (base_query, f"{base_query} official audio")
+        ]
+    )
     assert results
     assert results[0]["url"] == "https://youtube.com/exact-track"
     assert results[0]["matched_song"] == (
@@ -774,12 +873,14 @@ def test_search_candidates_supports_one_exact_popular_track():
 def test_search_candidates_rejects_results_unrelated_to_lyric_candidate():
     service = MusicService()
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "title": "Unrelated viral song",
-            "artist": "Another Artist",
-            "url": "https://youtube.com/unrelated",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "title": "Unrelated viral song",
+                "artist": "Another Artist",
+                "url": "https://youtube.com/unrelated",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates(
@@ -834,7 +935,7 @@ def test_candidate_title_match_rejects_different_song_by_same_artist():
 def test_youtube_search_uses_flat_metadata_for_faster_result_listing():
     service = MusicService()
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.extract_info.return_value = {"entries": []}
             service._search_youtube("Artist Song", 5)
@@ -852,22 +953,24 @@ def test_candidate_search_waits_for_second_provider_even_after_first_page():
     service = MusicService()
     fast_future = Future()
     slow_future = Future()
-    fast_future.set_result([
-        {
-            "title": f"Artist Song Version {index}",
-            "artist": "Artist",
-            "url": f"https://youtube.com/watch?v={index}",
-            "source": "YouTube",
-        }
-        for index in range(5)
-    ])
+    fast_future.set_result(
+        [
+            {
+                "title": "Song",
+                "artist": "Artist",
+                "url": f"https://youtube.com/watch?v={index}",
+                "source": "YouTube",
+            }
+            for index in range(5)
+        ]
+    )
 
     try:
         service._candidate_executor.submit = Mock(
             side_effect=[fast_future, slow_future]
         )
         with patch(
-            "services.music_service.wait",
+            "music.bootstrap.runtime.wait",
             side_effect=[
                 ({fast_future}, {slow_future}),
                 (set(), {slow_future}),
@@ -878,60 +981,57 @@ def test_candidate_search_waits_for_second_provider_even_after_first_page():
                 max_results=5,
             )
 
-        assert len(results) == 5
+        # All five provider URLs describe the same artist/title with no
+        # distinct duration evidence, so identity deduplication keeps one.
+        assert len(results) == 1
         assert mocked_wait.call_count == 2
         assert mocked_wait.call_args_list[1].kwargs["timeout"] > 6.0
     finally:
         service.shutdown()
 
 
-def test_candidate_search_uses_extended_shared_deadline():
-    from concurrent.futures import FIRST_COMPLETED, Future
+def test_candidate_search_uses_primary_and_extension_windows_under_one_deadline():
+    from concurrent.futures import Future
     from unittest.mock import Mock, patch
-    from services.music_service import CANDIDATE_SEARCH_TIMEOUT
+    import music.bootstrap.runtime as runtime_module
 
-    service = MusicService()
-    service._candidate_executor.submit = Mock(
-        side_effect=lambda *_args, **_kwargs: Future()
-    )
-    retry_reserve = min(2.0, CANDIDATE_SEARCH_TIMEOUT * 0.2)
-    expected_primary_budget = CANDIDATE_SEARCH_TIMEOUT - retry_reserve
+    clock = [0.0]
+    wait_windows = []
+
+    def advance_wait(futures, *, timeout, **_kwargs):
+        wait_windows.append((clock[0], timeout))
+        clock[0] += timeout
+        return set(), set(futures)
+
+    service = None
     try:
         with (
-            patch(
-                "services.music_service.deobfuscated_text_variants",
-                return_value=[],
-            ),
-            patch(
-                "services.music_service.wait",
-                side_effect=lambda futures, **_kwargs: (set(), set(futures)),
-            ) as mocked_wait,
+            patch("time.monotonic", side_effect=lambda: clock[0]),
+            patch.object(runtime_module, "wait", side_effect=advance_wait),
         ):
+            service = MusicService()
+            service._candidate_executor.submit = Mock(
+                side_effect=lambda *_args, **_kwargs: Future()
+            )
             result = service.search_candidates(
                 [{"artist": "Исполнитель", "title": "Песня"}],
             )
         assert result is None
-        assert mocked_wait.call_count == 1
-        assert (
-            mocked_wait.call_args_list[0].kwargs["timeout"]
-            <= expected_primary_budget
-        )
-        assert (
-            mocked_wait.call_args_list[0].kwargs["timeout"]
-            > expected_primary_budget - 1
-        )
-        assert mocked_wait.call_args_list[0].kwargs["return_when"] == FIRST_COMPLETED
-        assert CANDIDATE_SEARCH_TIMEOUT == 10
+        primary = [timeout for started, timeout in wait_windows if started < 7.0]
+        extension = [timeout for started, timeout in wait_windows if started >= 7.0]
+        assert sum(primary) == pytest.approx(7.0)
+        assert sum(extension) == pytest.approx(4.0)
+        assert clock[0] == pytest.approx(11.0)
     finally:
-        service.shutdown()
-
+        if service is not None:
+            service.shutdown()
 
 def test_download_uses_bounded_network_timeouts(tmp_path, caplog):
     service = MusicService()
     output_path = tmp_path / "track"
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.download.side_effect = yt_dlp.utils.DownloadError(
                 "temporary network failure"
@@ -953,28 +1053,32 @@ def test_download_uses_bounded_network_timeouts(tmp_path, caplog):
     assert options["file_access_retries"] == 1
 
 
-
-def test_search_keeps_youtube_results_that_finish_during_grace_period():
+def test_search_keeps_youtube_results_that_finish_during_grace_period(monkeypatch):
     from concurrent.futures import Future
     from unittest.mock import Mock, patch
 
+    import music.bootstrap.runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "PROVIDER_SEARCH_GRACE", 0.5)
     service = MusicService()
     soundcloud_future = Future()
     youtube_future = Future()
-    youtube_result = [{
-        "title": "Wanted song",
-        "artist": "Artist",
-        "url": "https://youtube.com/watch?v=late-result",
-        "source": "YouTube",
-    }]
+    youtube_result = [
+        {
+            "title": "Wanted song",
+            "artist": "Artist",
+            "url": "https://youtube.com/watch?v=late-result",
+            "source": "YouTube",
+        }
+    ]
     youtube_future.set_result(youtube_result)
 
     try:
-        service._search_executor.submit = Mock(
+        service._provider_io_executor.submit = Mock(
             side_effect=[soundcloud_future, youtube_future]
         )
         with patch(
-            "services.music_service.wait",
+            "music.bootstrap.runtime.wait",
             side_effect=[
                 (set(), {soundcloud_future, youtube_future}),
                 ({youtube_future}, {soundcloud_future}),
@@ -992,7 +1096,6 @@ def test_search_keeps_youtube_results_that_finish_during_grace_period():
         service.shutdown()
 
 
-
 def test_candidate_search_logs_timeout_after_waiting_for_second_provider(caplog):
     from concurrent.futures import Future
 
@@ -1002,22 +1105,24 @@ def test_candidate_search_logs_timeout_after_waiting_for_second_provider(caplog)
     service = MusicService()
     fast_future = Future()
     slow_future = Future()
-    fast_future.set_result([
-        {
-            "title": f"Artist Song Version {index}",
-            "artist": "Artist",
-            "url": f"https://youtube.com/early-stop-{index}",
-            "source": "YouTube",
-        }
-        for index in range(5)
-    ])
+    fast_future.set_result(
+        [
+            {
+                "title": "Song",
+                "artist": "Artist",
+                "url": f"https://youtube.com/early-stop-{index}",
+                "source": "YouTube",
+            }
+            for index in range(5)
+        ]
+    )
 
     try:
         service._candidate_executor.submit = Mock(
             side_effect=[fast_future, slow_future]
         )
         with patch(
-            "services.music_service.wait",
+            "music.bootstrap.runtime.wait",
             side_effect=[
                 ({fast_future}, {slow_future}),
                 (set(), {slow_future}),
@@ -1028,7 +1133,8 @@ def test_candidate_search_logs_timeout_after_waiting_for_second_provider(caplog)
                 max_results=5,
             )
 
-        assert len(results) == 5
+        # The provider's five URLs are duplicate identities, not five tracks.
+        assert len(results) == 1
         assert slow_future.cancelled()
     finally:
         service.shutdown()
@@ -1037,7 +1143,7 @@ def test_candidate_search_logs_timeout_after_waiting_for_second_provider(caplog)
     assert "[MUSIC][CANDIDATE][EARLY_STOP]" not in caplog.text
 
 
-def test_candidate_search_logs_late_completion_of_running_provider(caplog):
+def test_candidate_search_times_out_running_provider_without_late_result(caplog):
     from concurrent.futures import Future
 
     caplog.set_level("DEBUG", logger="music.provider")
@@ -1047,22 +1153,24 @@ def test_candidate_search_logs_late_completion_of_running_provider(caplog):
     fast_future = Future()
     slow_future = Future()
     slow_future.set_running_or_notify_cancel()
-    fast_future.set_result([
-        {
-            "title": f"Artist Song Version {index}",
-            "artist": "Artist",
-            "url": f"https://youtube.com/late-stop-{index}",
-            "source": "YouTube",
-        }
-        for index in range(5)
-    ])
+    fast_future.set_result(
+        [
+            {
+                "title": "Song",
+                "artist": "Artist",
+                "url": f"https://youtube.com/late-stop-{index}",
+                "source": "YouTube",
+            }
+            for index in range(5)
+        ]
+    )
 
     try:
         service._candidate_executor.submit = Mock(
             side_effect=[fast_future, slow_future]
         )
         with patch(
-            "services.music_service.wait",
+            "music.bootstrap.runtime.wait",
             side_effect=[
                 ({fast_future}, {slow_future}),
                 (set(), {slow_future}),
@@ -1073,21 +1181,29 @@ def test_candidate_search_logs_late_completion_of_running_provider(caplog):
                 max_results=5,
             )
 
-        assert len(results) == 5
-        slow_future.set_result([{
-            "title": "Artist Song SoundCloud version",
-            "artist": "Artist",
-            "url": "https://soundcloud.com/late-track",
-            "source": "SoundCloud",
-        }])
+        # The provider's five URLs are duplicate identities, not five tracks.
+        assert len(results) == 1
+        slow_future.set_result(
+            [
+                {
+                    "title": "Artist Song SoundCloud version",
+                    "artist": "Artist",
+                    "url": "https://soundcloud.com/late-track",
+                    "source": "SoundCloud",
+                }
+            ]
+        )
     finally:
         service.shutdown()
 
     assert "[MUSIC][CANDIDATE][TIMEOUT]" in caplog.text
     assert "[MUSIC][CANDIDATE][EARLY_STOP]" not in caplog.text
-    assert "[MUSIC][CANDIDATE][LATE_COMPLETION]" in caplog.text
-    assert "source=SoundCloud status=success results=1" in caplog.text
-
+    # Candidate-provider late completions are summarized by the timeout and
+    # final partial result; do not emit one warning per late track/provider.
+    assert "[MUSIC][CANDIDATE][LATE_COMPLETION]" not in caplog.text
+    assert "provider=SoundCloud outcome=ok" in caplog.text
+    # This test injects a completed Future directly, bypassing the provider
+    # invocation/reporting layer; it must not assert that layer's log output.
 
 
 def test_music_search_accepts_only_youtube_and_soundcloud_urls():
@@ -1102,7 +1218,7 @@ def test_music_search_accepts_only_youtube_and_soundcloud_urls():
 def test_download_rejects_unsupported_url_before_network_access(tmp_path):
     service = MusicService()
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             result = service.download("http://127.0.0.1:8000/admin", tmp_path / "track")
         assert result is None
         mocked_ydl.assert_not_called()
@@ -1133,7 +1249,7 @@ def test_download_cleans_partial_files_after_failure(tmp_path, failure):
         raise failure("simulated post-download failure")
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.download.side_effect = fail_after_creating_artifacts
             result = service.download(
@@ -1163,7 +1279,7 @@ def test_download_keeps_only_final_mp3_after_success(tmp_path):
         mp3_path.write_bytes(b"converted audio")
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.download.side_effect = create_download_artifacts
             result = service.download(
@@ -1188,12 +1304,14 @@ def test_download_rejects_oversized_converted_audio(tmp_path, monkeypatch):
     service = MusicService()
     output_path = tmp_path / "track"
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
+
             def create_oversized_audio(_urls):
                 Path(str(output_path) + ".mp3").write_bytes(
                     b"x" * (config.MAX_AUDIO_UPLOAD_BYTES + 1)
                 )
+
             instance.download.side_effect = create_oversized_audio
 
             result = service.download(
@@ -1202,7 +1320,10 @@ def test_download_rejects_oversized_converted_audio(tmp_path, monkeypatch):
             )
         assert result is None
         assert not Path(str(output_path) + ".mp3").exists()
-        assert mocked_ydl.call_args.args[0]["max_filesize"] == config.MAX_AUDIO_SOURCE_BYTES
+        assert (
+            mocked_ydl.call_args.args[0]["max_filesize"]
+            == config.MAX_AUDIO_SOURCE_BYTES
+        )
     finally:
         service.shutdown()
 
@@ -1210,23 +1331,23 @@ def test_download_rejects_oversized_converted_audio(tmp_path, monkeypatch):
 def test_search_uses_explicit_provider_search_extractors():
     service = MusicService()
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.extract_info.return_value = {"entries": []}
             service._search_youtube("plain search text", 5)
-            assert instance.extract_info.call_args.args[0] == "ytsearch10:plain search text"
+            assert (
+                instance.extract_info.call_args.args[0]
+                == "ytsearch10:plain search text"
+            )
     finally:
         service.shutdown()
-
 
 
 def test_music_url_allowlist_accepts_soundcloud_api_track_urls():
     assert MusicService._is_allowed_music_url(
         "https://api-v2.soundcloud.com/tracks/123"
     )
-    assert MusicService._is_allowed_music_url(
-        "https://www.youtube.com/watch?v=example"
-    )
+    assert MusicService._is_allowed_music_url("https://www.youtube.com/watch?v=example")
 
 
 def test_music_url_allowlist_rejects_credentials_and_nonstandard_ports():
@@ -1238,13 +1359,12 @@ def test_music_url_allowlist_rejects_credentials_and_nonstandard_ports():
     )
 
 
-
 def test_music_search_logs_query_length_without_logging_user_text(caplog):
     caplog.set_level("DEBUG", logger="music.provider")
     service = MusicService()
     private_query = "private lyric phrase must not appear in logs"
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.extract_info.return_value = {"entries": []}
             service._search_youtube(private_query, 5)
@@ -1259,72 +1379,48 @@ def test_emergency_shutdown_does_not_wait_for_executor_threads():
     from unittest.mock import Mock
 
     service = object.__new__(MusicService)
-    service._candidate_executor = Mock()
-    service._search_executor = Mock()
+    service._orchestration_executor = Mock()
+    service._provider_io_executor = Mock()
+    service._metadata_executor = Mock()
 
     service.shutdown_now()
 
-    service._candidate_executor.shutdown.assert_called_once_with(
+    service._orchestration_executor.shutdown.assert_called_once_with(
         wait=False,
         cancel_futures=True,
     )
-    service._search_executor.shutdown.assert_called_once_with(
+    service._provider_io_executor.shutdown.assert_called_once_with(
+        wait=False,
+        cancel_futures=True,
+    )
+    service._metadata_executor.shutdown.assert_called_once_with(
         wait=False,
         cancel_futures=True,
     )
 
-def test_youtube_data_api_enriches_video_statistics_in_one_bounded_call(monkeypatch):
-    import config
-    from types import SimpleNamespace
 
-    monkeypatch.setattr(config, "YOUTUBE_API_KEY", "test-api-key", raising=False)
-    service = MusicService()
-    results = [{
-        "source": "YouTube",
-        "track_id": "video-1",
-        "title": "Artist - Song",
-        "artist": "Artist",
-    }]
-    response = SimpleNamespace(
-        raise_for_status=lambda: None,
-        json=lambda: {
-            "items": [{
-                "id": "video-1",
-                "snippet": {
-                    "channelTitle": "Artist - Topic",
-                    "channelId": "channel-1",
-                    "publishedAt": "2026-11-01T12:00:00Z",
-                    "liveBroadcastContent": "none",
-                },
-                "statistics": {
-                    "viewCount": "123456",
-                    "likeCount": "789",
-                },
-                "contentDetails": {
-                    "duration": "PT3M20S",
-                },
-            }]
-        },
+def test_shutdown_waits_for_all_executor_pools():
+    from unittest.mock import Mock
+
+    service = object.__new__(MusicService)
+    service._orchestration_executor = Mock()
+    service._provider_io_executor = Mock()
+    service._metadata_executor = Mock()
+
+    service.shutdown()
+
+    service._orchestration_executor.shutdown.assert_called_once_with(
+        wait=True,
+        cancel_futures=True,
     )
-
-    try:
-        with patch("services.music_service.requests.get", return_value=response) as mocked_get:
-            enriched = service._enrich_youtube_metadata(results)
-    finally:
-        service.shutdown()
-
-    assert enriched[0]["view_count"] == 123456
-    assert enriched[0]["like_count"] == 789
-    assert enriched[0]["channel"] == "Artist - Topic"
-    assert enriched[0]["channel_id"] == "channel-1"
-    assert enriched[0]["upload_date"] == "20261101"
-    assert enriched[0]["live_status"] == "none"
-    assert enriched[0]["duration"] == 200
-    mocked_get.assert_called_once()
-    assert mocked_get.call_args.kwargs["timeout"] == (1.0, 2.0)
-    assert mocked_get.call_args.kwargs["params"]["id"] == "video-1"
-    assert mocked_get.call_args.kwargs["params"]["part"] == "snippet,statistics,contentDetails"
-    assert mocked_get.call_args.kwargs["params"]["key"] == "test-api-key"
+    service._provider_io_executor.shutdown.assert_called_once_with(
+        wait=True,
+        cancel_futures=True,
+    )
+    service._metadata_executor.shutdown.assert_called_once_with(
+        wait=True,
+        cancel_futures=True,
+    )
 
 
 def test_youtube_search_preserves_available_publication_and_channel_metadata():
@@ -1345,7 +1441,7 @@ def test_youtube_search_preserves_available_publication_and_channel_metadata():
     }
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.extract_info.return_value = {
                 "entries": [
@@ -1392,7 +1488,7 @@ def test_audio_provider_rate_limiters_are_isolated():
     }
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.extract_info.return_value = {"entries": [entry]}
             soundcloud_results = service._search_soundcloud("Artist Song", 3)
@@ -1403,15 +1499,20 @@ def test_audio_provider_rate_limiters_are_isolated():
             soundcloud_gate.reset_mock()
             youtube_gate.reset_mock()
             instance.extract_info.return_value = {
-                "entries": [{
-                    **entry,
-                    "webpage_url": "https://www.youtube.com/watch?v=provider-id",
-                }]
+                "entries": [
+                    {
+                        **entry,
+                        "webpage_url": "https://www.youtube.com/watch?v=provider-id",
+                    }
+                ]
             }
             youtube_results = service._search_youtube("Artist Song", 3)
             youtube_gate.assert_called_once()
             soundcloud_gate.assert_not_called()
-            assert youtube_results[0]["url"] == "https://www.youtube.com/watch?v=provider-id"
+            assert (
+                youtube_results[0]["url"]
+                == "https://www.youtube.com/watch?v=provider-id"
+            )
     finally:
         service.shutdown()
 
@@ -1465,38 +1566,20 @@ def test_variant_filter_uses_word_boundaries_and_requested_variant():
         "Olive Tree",
         "Song Instrumentalist",
     ]
-    assert MusicService._filter_unwanted_variants(
-        results,
-        "Artist Song karaoke",
-    ) == results
-    assert MusicService._filter_unwanted_variants(
-        results,
-        "Artist Song instrumental",
-    ) == results
-
-
-def test_shazam_recognition_falls_back_when_concurrency_limit_is_full(monkeypatch, caplog):
-    from unittest.mock import Mock
-
-    service = MusicService()
-    recognizer = Mock()
-    monkeypatch.setattr(service, "_recognize_shazam_async", recognizer)
-    assert service._shazam_semaphore.acquire(blocking=False)
-    assert service._shazam_semaphore.acquire(blocking=False)
-
-    try:
-        import logging
-
-        with caplog.at_level(logging.INFO, logger="music.provider"):
-            assert service.recognize("voice.ogg") is None
-        recognizer.assert_not_called()
-        assert "[MUSIC][SHAZAM][BUSY]" in caplog.text
-    finally:
-        service._shazam_semaphore.release()
-        service._shazam_semaphore.release()
-        service.shutdown()
-
-
+    assert [
+        item["title"]
+        for item in MusicService._filter_unwanted_variants(
+            results,
+            "Artist Song karaoke",
+        )
+    ] == ["Olive Tree", "Song Instrumentalist", "Song Karaoke Version"]
+    assert [
+        item["title"]
+        for item in MusicService._filter_unwanted_variants(
+            results,
+            "Artist Song instrumental",
+        )
+    ] == ["Olive Tree", "Song Instrumentalist", "Song (Instrumental)"]
 
 
 def test_candidate_title_match_ignores_short_stopwords():
@@ -1524,12 +1607,14 @@ def test_candidate_title_match_accepts_full_artist_and_title_in_video_title():
 def test_search_candidates_rejects_wrong_artist_with_shared_stopword_title():
     service = MusicService()
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "artist": "RID - SO2",
-            "title": "На Плаге",
-            "url": "https://youtube.com/wrong-artist",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "artist": "RID - SO2",
+                "title": "На Плаге",
+                "url": "https://youtube.com/wrong-artist",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates(
@@ -1545,12 +1630,14 @@ def test_search_candidates_rejects_wrong_artist_with_shared_stopword_title():
 def test_search_candidates_accepts_artist_named_in_full_video_title():
     service = MusicService()
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "artist": "YouTube",
-            "title": "Время и Стекло - На Стиле (Official Video)",
-            "url": "https://youtube.com/right-artist",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "artist": "YouTube",
+                "title": "Время и Стекло - На Стиле (Official Video)",
+                "url": "https://youtube.com/right-artist",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates(
@@ -1564,17 +1651,18 @@ def test_search_candidates_accepts_artist_named_in_full_video_title():
     assert result[0]["url"] == "https://youtube.com/right-artist"
 
 
-
 def test_search_candidates_rejects_exact_title_when_provider_artist_conflicts():
     service = MusicService()
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "artist": "Metallica",
-            "channel": "Metallica",
-            "title": "Halo",
-            "url": "https://youtube.com/wrong-artist-exact-title",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "artist": "Metallica",
+                "channel": "Metallica",
+                "title": "Halo",
+                "url": "https://youtube.com/wrong-artist-exact-title",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates(
@@ -1587,18 +1675,19 @@ def test_search_candidates_rejects_exact_title_when_provider_artist_conflicts():
     assert result is None
 
 
-
 @pytest.mark.parametrize("title", ["Halo", "Love Story"])
 def test_search_candidates_rejects_short_exact_title_without_artist_match(title):
     service = MusicService()
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "artist": "YouTube",
-            "channel": "YouTube",
-            "title": title,
-            "url": "https://youtube.com/wrong-short-title",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "artist": "YouTube",
+                "channel": "YouTube",
+                "title": title,
+                "url": "https://youtube.com/wrong-short-title",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates(
@@ -1614,13 +1703,15 @@ def test_search_candidates_rejects_short_exact_title_without_artist_match(title)
 def test_search_candidates_allows_exact_title_with_three_significant_words():
     service = MusicService()
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "artist": "YouTube",
-            "channel": "YouTube",
-            "title": "Never Gonna Leave",
-            "url": "https://youtube.com/three-word-title",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "artist": "YouTube",
+                "channel": "YouTube",
+                "title": "Never Gonna Leave",
+                "url": "https://youtube.com/three-word-title",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates(
@@ -1637,13 +1728,15 @@ def test_search_candidates_allows_exact_title_with_three_significant_words():
 def test_search_candidates_keeps_matching_artist_when_channel_conflicts():
     service = MusicService()
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "artist": "Beyonce",
-            "channel": "Metallica",
-            "title": "Halo",
-            "url": "https://youtube.com/matching-artist",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "artist": "Beyonce",
+                "channel": "Metallica",
+                "title": "Halo",
+                "url": "https://youtube.com/matching-artist",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates(
@@ -1657,7 +1750,6 @@ def test_search_candidates_keeps_matching_artist_when_channel_conflicts():
     assert result[0]["url"] == "https://youtube.com/matching-artist"
 
 
-
 def test_search_splits_artist_title_and_filters_wrong_artist():
     from concurrent.futures import Future
     from unittest.mock import Mock
@@ -1666,19 +1758,34 @@ def test_search_splits_artist_title_and_filters_wrong_artist():
     expected = service._split_artist_title("Кино - Группа крови")
     assert expected == {"artist": "Кино", "title": "Группа крови"}
     assert service._split_artist_title("Blink-182 - What's My Age Again") == {
-        "artist": "Blink-182", "title": "What's My Age Again"
+        "artist": "Blink-182",
+        "title": "What's My Age Again",
     }
-    assert service._split_artist_title("длинный фрагмент текста песни — который содержит более восьми слов в запросе") is None
+    assert (
+        service._split_artist_title(
+            "длинный фрагмент текста песни — который содержит более восьми слов в запросе"
+        )
+        is None
+    )
 
     tracks = [
-        {"title": "Группа крови", "artist": "Кино", "url": "https://youtube.com/watch?v=right", "source": "YouTube"},
-        {"title": "Группа крови", "artist": "Другой артист", "url": "https://youtube.com/watch?v=wrong", "source": "YouTube"},
+        {
+            "title": "Группа крови",
+            "artist": "Кино",
+            "url": "https://youtube.com/watch?v=right",
+            "source": "YouTube",
+        },
+        {
+            "title": "Группа крови",
+            "artist": "Другой артист",
+            "url": "https://youtube.com/watch?v=wrong",
+            "source": "YouTube",
+        },
     ]
     soundcloud, youtube = Future(), Future()
     soundcloud.set_result([])
     youtube.set_result(tracks)
-    service._search_executor.submit = Mock(side_effect=[soundcloud, youtube])
-    service._enrich_youtube_metadata = lambda results, **_kwargs: results
+    service._provider_io_executor.submit = Mock(side_effect=[soundcloud, youtube])
     try:
         found = service.search("Кино - Группа крови")
         assert [item["artist"] for item in found] == ["Кино"]
@@ -1686,44 +1793,14 @@ def test_search_splits_artist_title_and_filters_wrong_artist():
         service.shutdown()
 
 
-def test_search_passes_local_cancel_event_to_youtube_metadata_enrichment():
-    import threading
-    from concurrent.futures import Future
-    from unittest.mock import Mock
-
-    service = MusicService()
-    soundcloud, youtube = Future(), Future()
-    soundcloud.set_result([])
-    youtube.set_result([{
-        "title": "Song",
-        "artist": "Artist",
-        "url": "https://youtube.com/watch?v=cancel-event-test",
-        "source": "YouTube",
-        "track_id": "cancel-event-test",
-    }])
-    service._search_executor.submit = Mock(side_effect=[soundcloud, youtube])
-    received = []
-
-    def enrich(results, *, cancel_event=None):
-        received.append(cancel_event)
-        return results
-
-    service._enrich_youtube_metadata = enrich
-    try:
-        # Use an explicit identity so this test isolates cancellation-event
-        # propagation rather than relying on unrelated lyric-title matching.
-        results = service.search("Artist - Song")
-    finally:
-        service.shutdown()
-
-    assert results
-    assert len(received) == 1
-    assert isinstance(received[0], threading.Event)
-
-
 def test_search_fallback_without_expected_keeps_lyric_fragment_matches():
     tracks = [
-        {"title": "Official Music Video", "artist": "Artist", "url": "https://youtube.com/watch?v=fragment", "source": "YouTube"}
+        {
+            "title": "Official Music Video",
+            "artist": "Artist",
+            "url": "https://youtube.com/watch?v=fragment",
+            "source": "YouTube",
+        }
     ]
     assert MusicService._filter_relevant_candidates(tracks, None) == tracks
 
@@ -1736,17 +1813,15 @@ def test_music_service_semaphores_and_rate_limiters_are_shared():
         assert first._youtube_search_semaphore is second._youtube_search_semaphore
         assert first._soundcloud_search_semaphore is second._soundcloud_search_semaphore
         assert first._download_semaphore is second._download_semaphore
-        assert first._shazam_semaphore is second._shazam_semaphore
         assert first._youtube_rate_limiter is second._youtube_rate_limiter
         assert first._soundcloud_rate_limiter is second._soundcloud_rate_limiter
-        assert first._youtube_stats_rate_limiter is second._youtube_stats_rate_limiter
     finally:
         first.shutdown()
         second.shutdown()
 
 
 def test_soundcloud_search_capacity_and_provider_slot_wait_timeout():
-    import services.music_service as music_module
+    import music.bootstrap.runtime as music_module
 
     service = MusicService()
     acquired = 0
@@ -1762,33 +1837,22 @@ def test_soundcloud_search_capacity_and_provider_slot_wait_timeout():
         service.shutdown()
 
 
-def test_enrich_youtube_metadata_retries_transient_503(monkeypatch):
-    from unittest.mock import Mock
-    from types import SimpleNamespace
-    import requests
-    import services.music_service as music_module
+def test_provider_slot_zero_timeout_is_a_nonblocking_acquire():
+    import threading
 
-    monkeypatch.setattr(config, "YOUTUBE_API_KEY", "test-key", raising=False)
-    monkeypatch.setattr(music_module.time, "sleep", lambda _seconds: None)
-    service = MusicService()
-    monkeypatch.setattr(service._youtube_stats_rate_limiter, "_next_allowed_at", 0.0)
+    semaphore = threading.BoundedSemaphore(1)
 
-    def response(status, payload=None):
-        def raise_for_status():
-            if status >= 400:
-                raise requests.HTTPError(f"HTTP {status}")
-        return SimpleNamespace(status_code=status, json=lambda: payload or {"items": []}, raise_for_status=raise_for_status)
+    assert MusicService._acquire_provider_slot(semaphore, None, 0.0) is True
+    assert MusicService._acquire_provider_slot(semaphore, None, 0.0) is False
+    semaphore.release()
 
-    get = Mock(side_effect=[response(503), response(200, {"items": [{"id": "v1", "snippet": {"channelTitle": "Artist"}, "statistics": {"viewCount": "12"}}]})])
-    monkeypatch.setattr(music_module.requests, "get", get)
-    try:
-        tracks = [{"source": "YouTube", "track_id": "v1", "title": "Song", "url": "https://youtube.com/watch?v=v1"}]
-        result = service._enrich_youtube_metadata(tracks)
-    finally:
-        service.shutdown()
-
-    assert get.call_count == 2
-    assert result[0]["view_count"] == 12
+    cancel_event = threading.Event()
+    cancel_event.set()
+    assert MusicService._acquire_provider_slot(
+        semaphore,
+        cancel_event,
+        0.0,
+    ) is False
 
 
 def test_search_explicit_expected_uses_isolated_raw_cache_key():
@@ -1808,22 +1872,23 @@ def test_search_explicit_expected_uses_isolated_raw_cache_key():
     service._music_cache = cache
     soundcloud, youtube = Future(), Future()
     soundcloud.set_result([])
-    youtube.set_result([
-        {
-            "title": "Nightcall",
-            "artist": "Kavinsky",
-            "url": "https://youtube.com/watch?v=right",
-            "source": "YouTube",
-        },
-        {
-            "title": "Nightcall",
-            "artist": "Different Artist",
-            "url": "https://youtube.com/watch?v=wrong",
-            "source": "YouTube",
-        },
-    ])
-    service._search_executor.submit = Mock(side_effect=[soundcloud, youtube])
-    service._enrich_youtube_metadata = lambda results, **_kwargs: results
+    youtube.set_result(
+        [
+            {
+                "title": "Nightcall",
+                "artist": "Kavinsky",
+                "url": "https://youtube.com/watch?v=right",
+                "source": "YouTube",
+            },
+            {
+                "title": "Nightcall",
+                "artist": "Different Artist",
+                "url": "https://youtube.com/watch?v=wrong",
+                "source": "YouTube",
+            },
+        ]
+    )
+    service._provider_io_executor.submit = Mock(side_effect=[soundcloud, youtube])
 
     try:
         results = service.search(
@@ -1835,7 +1900,7 @@ def test_search_explicit_expected_uses_isolated_raw_cache_key():
 
     assert [item["artist"] for item in results] == ["Kavinsky"]
     cache.get_search.assert_called_once_with(
-        "audio_raw:v2:combined",
+        "audio_raw:v3:combined",
         "v2|same query|artist=Kavinsky|title=Nightcall",
         5,
     )
@@ -1845,130 +1910,6 @@ def test_search_explicit_expected_uses_isolated_raw_cache_key():
     assert all("ranking_score" not in item for item in cached_raw)
 
 
-def test_shazam_recognize_passes_max_skew(monkeypatch):
-    import asyncio
-    import services.music_service as music_module
-
-    calls = []
-
-    class FakeShazam:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        async def recognize(self, filepath, max_skew=None):
-            calls.append((filepath, max_skew))
-            return {"track": {"title": "Song", "subtitle": "Artist"}}
-
-    monkeypatch.setattr(music_module, "Shazam", FakeShazam)
-    service = MusicService()
-    try:
-        result = asyncio.run(service._recognize_shazam_async("voice.ogg"))
-    finally:
-        service.shutdown()
-
-    assert result == {"title": "Song", "artist": "Artist"}
-    assert calls == [("voice.ogg", 1e-3)]
-
-
-def test_shazam_signature_error_is_logged_without_traceback(monkeypatch, caplog):
-    import asyncio
-    import logging
-    import services.music_service as music_module
-
-    class SignatureError(Exception):
-        pass
-
-    class FakeShazam:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        async def recognize(self, filepath, max_skew=None):
-            raise SignatureError("unsupported media")
-
-    monkeypatch.setattr(music_module, "Shazam", FakeShazam)
-    service = MusicService()
-    try:
-        with caplog.at_level(logging.WARNING, logger="music.provider"):
-            result = asyncio.run(service._recognize_shazam_async("voice.ogg"))
-    finally:
-        service.shutdown()
-
-    assert result is None
-    assert "[MUSIC][SHAZAM][UNSUPPORTED_FORMAT]" in caplog.text
-    assert "Traceback" not in caplog.text
-
-
-def test_shazam_without_max_skew_support_falls_back_with_warning(monkeypatch, caplog):
-    import asyncio
-    import logging
-    import services.music_service as music_module
-
-    calls = []
-
-    class FakeShazam:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        async def recognize(self, filepath):
-            calls.append(filepath)
-            return None
-
-    monkeypatch.setattr(music_module, "Shazam", FakeShazam)
-    service = MusicService()
-    try:
-        with caplog.at_level(logging.WARNING, logger="music.provider"):
-            result = asyncio.run(service._recognize_shazam_async("voice.ogg"))
-    finally:
-        service.shutdown()
-
-    assert result is None
-    assert calls == ["voice.ogg"]
-    assert "[MUSIC][SHAZAM][MAX_SKEW_UNSUPPORTED]" in caplog.text
-
-
-def test_enrich_youtube_metadata_does_not_retry_non_transient_http_error(monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-    import requests
-    import services.music_service as music_module
-
-    monkeypatch.setattr(config, "YOUTUBE_API_KEY", "test-key", raising=False)
-    service = MusicService()
-    monkeypatch.setattr(service._youtube_stats_rate_limiter, "_next_allowed_at", 0.0)
-
-    def raise_404():
-        raise requests.HTTPError("HTTP 404")
-
-    response = SimpleNamespace(
-        status_code=404,
-        json=lambda: {},
-        raise_for_status=raise_404,
-    )
-    get = Mock(return_value=response)
-    monkeypatch.setattr(music_module.requests, "get", get)
-    try:
-        service._enrich_youtube_metadata([
-            {
-                "source": "YouTube",
-                "track_id": "missing",
-                "url": "https://youtube.com/watch?v=missing",
-            }
-        ])
-    finally:
-        service.shutdown()
-
-    assert get.call_count == 1
-
-
 def test_search_without_parsed_expected_rejects_unrelated_low_confidence_results():
     from concurrent.futures import Future
     from unittest.mock import Mock
@@ -1976,14 +1917,17 @@ def test_search_without_parsed_expected_rejects_unrelated_low_confidence_results
     service = MusicService()
     soundcloud, youtube = Future(), Future()
     soundcloud.set_result([])
-    youtube.set_result([{
-        "title": "Official Music Video",
-        "artist": "Uploader",
-        "url": "https://youtube.com/watch?v=low-confidence",
-        "source": "YouTube",
-    }])
-    service._search_executor.submit = Mock(side_effect=[soundcloud, youtube])
-    service._enrich_youtube_metadata = lambda results, **_kwargs: results
+    youtube.set_result(
+        [
+            {
+                "title": "Official Music Video",
+                "artist": "Uploader",
+                "url": "https://youtube.com/watch?v=low-confidence",
+                "source": "YouTube",
+            }
+        ]
+    )
+    service._provider_io_executor.submit = Mock(side_effect=[soundcloud, youtube])
 
     try:
         results = service.search(
@@ -1993,97 +1937,6 @@ def test_search_without_parsed_expected_rejects_unrelated_low_confidence_results
         service.shutdown()
 
     assert results is None
-
-
-
-def test_search_candidates_retries_mixed_script_title_after_no_verified_results(monkeypatch):
-    monkeypatch.setattr(
-        "services.music_service.config.MUSIC_CACHE_ENABLED",
-        False,
-        raising=False,
-    )
-    service = MusicService()
-    calls = []
-    track = {
-        "title": "cuteplugg - gichik",
-        "artist": "cuteplugg",
-        "url": "https://youtube.com/watch?v=mixed-script-title",
-        "source": "YouTube",
-    }
-
-    def youtube_search(query, max_results, cancel_event=None):
-        calls.append(query)
-        return [track] if "gichik" in query else []
-
-    service._search_youtube = youtube_search
-    service._search_soundcloud = (
-        lambda query, max_results, cancel_event=None: []
-    )
-    try:
-        results = service.search_candidates(
-            [{"artist": "cuteplugg", "title": "Gи4иk"}],
-            max_results=3,
-        )
-    finally:
-        service.shutdown()
-
-    assert results
-    assert results[0]["url"] == track["url"]
-    assert results[0]["matched_song"] == "cuteplugg — Gи4иk"
-    assert any("гичик" in query for query in calls)
-    assert any("gichik" in query for query in calls)
-
-
-
-def test_search_candidates_retries_only_the_candidate_without_results(monkeypatch):
-    monkeypatch.setattr(
-        "services.music_service.config.MUSIC_CACHE_ENABLED",
-        False,
-        raising=False,
-    )
-    service = MusicService()
-    calls = []
-    first_track = {
-        "title": "Artist - First Song",
-        "artist": "Artist",
-        "url": "https://youtube.com/watch?v=first-song",
-        "source": "YouTube",
-    }
-    second_track = {
-        "title": "Artist - gichik",
-        "artist": "Artist",
-        "url": "https://youtube.com/watch?v=second-song",
-        "source": "YouTube",
-    }
-
-    def youtube_search(query, max_results, cancel_event=None):
-        calls.append(query)
-        if "First Song" in query:
-            return [first_track]
-        if "гичик" in query:
-            return [second_track]
-        return []
-
-    service._search_youtube = youtube_search
-    service._search_soundcloud = (
-        lambda query, max_results, cancel_event=None: []
-    )
-    try:
-        results = service.search_candidates(
-            [
-                {"artist": "Artist", "title": "First Song"},
-                {"artist": "Artist", "title": "Gи4иk"},
-            ],
-            max_results=5,
-        )
-    finally:
-        service.shutdown()
-
-    assert {item["url"] for item in results} == {
-        first_track["url"], second_track["url"],
-    }
-    assert any("гичик" in query for query in calls)
-
 
 
 def test_artist_only_filter_keeps_requested_artist_and_rejects_explicit_conflicts():
@@ -2113,31 +1966,32 @@ def test_artist_only_search_uses_artist_aware_ranking():
     service = MusicService()
     soundcloud, youtube = Future(), Future()
     soundcloud.set_result([])
-    youtube.set_result([
-        {
-            "title": "Low-view track",
-            "artist": "Kavinsky",
-            "view_count": 12,
-            "url": "https://youtube.com/watch?v=low-view",
-            "source": "YouTube",
-        },
-        {
-            "title": "Popular hit",
-            "artist": "Kavinsky",
-            "view_count": 30_000_000,
-            "url": "https://youtube.com/watch?v=popular-hit",
-            "source": "YouTube",
-        },
-        {
-            "title": "Wrong artist hit",
-            "artist": "Different Artist",
-            "view_count": 100_000_000,
-            "url": "https://youtube.com/watch?v=wrong-artist",
-            "source": "YouTube",
-        },
-    ])
-    service._search_executor.submit = Mock(side_effect=[soundcloud, youtube])
-    service._enrich_youtube_metadata = lambda results, **_kwargs: results
+    youtube.set_result(
+        [
+            {
+                "title": "Low-view track",
+                "artist": "Kavinsky",
+                "view_count": 12,
+                "url": "https://youtube.com/watch?v=low-view",
+                "source": "YouTube",
+            },
+            {
+                "title": "Popular hit",
+                "artist": "Kavinsky",
+                "view_count": 30_000_000,
+                "url": "https://youtube.com/watch?v=popular-hit",
+                "source": "YouTube",
+            },
+            {
+                "title": "Wrong artist hit",
+                "artist": "Different Artist",
+                "view_count": 100_000_000,
+                "url": "https://youtube.com/watch?v=wrong-artist",
+                "source": "YouTube",
+            },
+        ]
+    )
+    service._provider_io_executor.submit = Mock(side_effect=[soundcloud, youtube])
 
     try:
         results = service.search(
@@ -2151,85 +2005,33 @@ def test_artist_only_search_uses_artist_aware_ranking():
     assert all(item["artist"] == "Kavinsky" for item in results)
 
 
-
-def test_search_candidates_keeps_time_for_mixed_script_retry(monkeypatch):
-    import time
-
-    monkeypatch.setattr(
-        "services.music_service.config.MUSIC_CACHE_ENABLED",
-        False,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "services.music_service.CANDIDATE_SEARCH_TIMEOUT",
-        1.2,
-    )
-    service = MusicService()
-    calls = []
-    track = {
-        "title": "Artist — гичик",
-        "artist": "Artist",
-        "url": "https://youtube.com/watch?v=reserved-retry",
-        "source": "YouTube",
-    }
-
-    def youtube_search(query, max_results, cancel_event=None):
-        calls.append(query)
-        if "Gи4иk" in query:
-            time.sleep(1.0)
-            return []
-        if "гичик" in query:
-            return [track]
-        return []
-
-    def soundcloud_search(query, max_results, cancel_event=None):
-        if "Gи4иk" in query:
-            time.sleep(1.0)
-        return []
-
-    service._search_youtube = youtube_search
-    service._search_soundcloud = soundcloud_search
-
-    try:
-        results = service.search_candidates(
-            [{"artist": "Artist", "title": "Gи4иk"}],
-            max_results=3,
-        )
-    finally:
-        service.shutdown()
-
-    assert results
-    assert results[0]["url"] == track["url"]
-    assert any("гичик" in query for query in calls)
-
-
-
 def test_search_waits_for_second_provider_when_first_fills_the_page(monkeypatch):
     import time
     from concurrent.futures import Future
     from unittest.mock import Mock
 
     monkeypatch.setattr(
-        "services.music_service.PROVIDER_SEARCH_TIMEOUT",
+        "music.bootstrap.runtime.PROVIDER_SEARCH_TIMEOUT",
         0.5,
     )
     monkeypatch.setattr(
-        "services.music_service.PROVIDER_SEARCH_GRACE",
+        "music.bootstrap.runtime.PROVIDER_SEARCH_GRACE",
         0.05,
     )
     service = MusicService()
     soundcloud, youtube = Future(), Future()
-    youtube.set_result([
-        {
-            "title": "Song",
-            "artist": "Artist",
-            "url": f"https://youtube.com/watch?v=fast-{index}",
-            "source": "YouTube",
-        }
-        for index in range(5)
-    ])
-    service._search_executor.submit = Mock(side_effect=[soundcloud, youtube])
-    service._enrich_youtube_metadata = lambda results, **_kwargs: results
+    youtube.set_result(
+        [
+            {
+                "title": "Song",
+                "artist": "Artist",
+                "url": f"https://youtube.com/watch?v=fast-{index}",
+                "source": "YouTube",
+            }
+            for index in range(5)
+        ]
+    )
+    service._provider_io_executor.submit = Mock(side_effect=[soundcloud, youtube])
 
     started = time.monotonic()
     try:
@@ -2249,7 +2051,7 @@ def test_search_returns_partial_relevant_cache_hit_without_provider_search():
     class Cache:
         def get_search(self, provider, query, max_results):
             assert (provider, query, max_results) == (
-                "audio_raw:v2:combined",
+                "audio_raw:v3:combined",
                 "v2|Kavinsky - Nightcall|artist=Kavinsky|title=Nightcall",
                 5,
             )
@@ -2268,7 +2070,7 @@ def test_search_returns_partial_relevant_cache_hit_without_provider_search():
 
     service = MusicService()
     service._music_cache = Cache()
-    service._search_executor.submit = Mock(
+    service._provider_io_executor.submit = Mock(
         side_effect=AssertionError("provider search must not run on cache hit")
     )
     try:
@@ -2279,134 +2081,6 @@ def test_search_returns_partial_relevant_cache_hit_without_provider_search():
     assert results is not None
     assert len(results) == 3
     assert all(item["artist"] == "Kavinsky" for item in results)
-
-
-def test_search_retries_deobfuscated_query_when_primary_has_no_relevant_results(
-    monkeypatch,
-):
-    monkeypatch.setattr("services.music_service.PROVIDER_SEARCH_TIMEOUT", 0.6)
-    monkeypatch.setattr("services.music_service.PROVIDER_SEARCH_GRACE", 0.2)
-    service = MusicService()
-    calls = []
-    track = {
-        "title": "Artist - гичик",
-        "artist": "Artist",
-        "url": "https://youtube.com/watch?v=deobfuscated-search",
-        "source": "YouTube",
-    }
-
-    def provider(query, max_results, cancel_event=None):
-        calls.append(query)
-        return [track] if "гичик" in query else []
-
-    service._search_youtube = provider
-    service._search_soundcloud = provider
-    try:
-        results = service.search(
-            "Artist Gи4иk",
-            max_results=3,
-            expected={"artist": "Artist", "title": "Gи4иk"},
-        )
-    finally:
-        service.shutdown()
-
-    assert results
-    assert results[0]["url"] == track["url"]
-    assert any("гичик" in query for query in calls)
-
-
-def test_search_does_not_deobfuscate_retry_when_primary_has_results(monkeypatch):
-    monkeypatch.setattr("services.music_service.PROVIDER_SEARCH_TIMEOUT", 0.6)
-    monkeypatch.setattr("services.music_service.PROVIDER_SEARCH_GRACE", 0.2)
-    service = MusicService()
-    calls = []
-    track = {
-        "title": "Artist - Gи4иk",
-        "artist": "Artist",
-        "url": "https://youtube.com/watch?v=primary-result",
-        "source": "YouTube",
-    }
-
-    def provider(query, max_results, cancel_event=None):
-        calls.append(query)
-        return [track]
-
-    service._search_youtube = provider
-    service._search_soundcloud = lambda *_args, **_kwargs: []
-    try:
-        results = service.search(
-            "Artist Gи4иk",
-            max_results=3,
-            expected={"artist": "Artist", "title": "Gи4иk"},
-        )
-    finally:
-        service.shutdown()
-
-    assert results
-    assert results[0]["url"] == track["url"]
-    assert calls == ["Artist Gи4иk"]
-
-
-def test_search_does_not_start_deobfuscation_retry_after_cancellation(monkeypatch):
-    import threading
-
-    monkeypatch.setattr("services.music_service.PROVIDER_SEARCH_TIMEOUT", 0.6)
-    monkeypatch.setattr("services.music_service.PROVIDER_SEARCH_GRACE", 0.2)
-    service = MusicService()
-    cancel_event = threading.Event()
-    calls = []
-
-    def provider(query, max_results, cancel_event=None):
-        calls.append(query)
-        if cancel_event is not None:
-            cancel_event.set()
-        return []
-
-    service._search_youtube = provider
-    service._search_soundcloud = provider
-    try:
-        results = service.search(
-            "Artist Gи4иk",
-            max_results=3,
-            cancel_event=cancel_event,
-            expected={"artist": "Artist", "title": "Gи4иk"},
-        )
-    finally:
-        service.shutdown()
-
-    assert results is None
-    assert calls
-    assert all(query == "Artist Gи4иk" for query in calls)
-
-
-def test_candidate_search_deobfuscates_artist_and_title_together():
-    from services.text_normalization import deobfuscated_text_variants
-
-    variants = deobfuscated_text_variants("Кишл4к Gи4иk")
-    assert "кишлчк гичик" in variants
-    assert "kishlchk gichik" in variants
-
-
-
-def test_search_retry_reserve_is_zero_without_recovery_variants():
-    from services.music_service import _music_search_retry_reserve
-
-    assert _music_search_retry_reserve([]) == 0.0
-
-
-def test_search_retry_reserve_is_bounded_when_recovery_is_available():
-    from services.music_service import (
-        PROVIDER_SEARCH_GRACE,
-        PROVIDER_SEARCH_TIMEOUT,
-        _music_search_retry_reserve,
-    )
-
-    expected = min(
-        PROVIDER_SEARCH_GRACE * 2,
-        2.0,
-        (PROVIDER_SEARCH_TIMEOUT + PROVIDER_SEARCH_GRACE) / 4,
-    )
-    assert _music_search_retry_reserve(["normalized query"]) == expected
 
 
 def test_provider_search_returns_raw_uploader_without_promoting_it_to_artist():
@@ -2422,7 +2096,7 @@ def test_provider_search_returns_raw_uploader_without_promoting_it_to_artist():
     }
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             mocked_ydl.return_value.__enter__.return_value.extract_info.return_value = {
                 "entries": [entry],
             }
@@ -2465,9 +2139,8 @@ def test_candidate_search_does_not_reuse_ranked_cache_entries():
     assert result is None
 
 
-
 def test_raw_candidate_contract_survives_sqlite_cache(tmp_path):
-    from storage.sqlite_music_cache import SQLiteMusicCache
+    from music.infrastructure.cache.sqlite_music_cache import SQLiteMusicCache
 
     cache = SQLiteMusicCache(tmp_path / "music-cache.sqlite3")
     candidate = {
@@ -2482,13 +2155,13 @@ def test_raw_candidate_contract_survives_sqlite_cache(tmp_path):
     }
 
     cache.set_search(
-        "audio_raw:v2:combined",
+        "audio_raw:v3:combined",
         "v2|Song|artist=|title=",
         5,
         [candidate],
     )
     cached = cache.get_search(
-        "audio_raw:v2:combined",
+        "audio_raw:v3:combined",
         "v2|Song|artist=|title=",
         5,
     )
@@ -2501,7 +2174,7 @@ def test_phase_b_metadata_resolution_is_limited_to_three_candidates():
 
     service = MusicService()
     service._extract_candidate_metadata = Mock(
-        side_effect=lambda candidate, _cancel_event=None: {
+        side_effect=lambda candidate, _cancel_event=None, *, deadline=None: {
             "artist": f"Artist {candidate['url']}",
             "uploader": "Uploader",
             "channel": "Uploader",
@@ -2539,12 +2212,14 @@ def test_phase_b_metadata_resolution_observes_cancellation():
     cancel_event = threading.Event()
     cancel_event.set()
     service._extract_candidate_metadata = Mock(return_value=None)
-    candidates = [{
-        "title": "Song",
-        "url": "https://youtube.com/watch?v=metadata-cancel",
-        "source": "YouTube",
-        "is_flat": True,
-    }]
+    candidates = [
+        {
+            "title": "Song",
+            "url": "https://youtube.com/watch?v=metadata-cancel",
+            "source": "YouTube",
+            "is_flat": True,
+        }
+    ]
 
     try:
         result = service._resolve_flat_candidate_metadata(
@@ -2558,42 +2233,45 @@ def test_phase_b_metadata_resolution_observes_cancellation():
     service._extract_candidate_metadata.assert_not_called()
 
 
-
 def test_raw_cache_update_does_not_erase_resolved_artist_or_duration(tmp_path):
-    from storage.sqlite_music_cache import SQLiteMusicCache
+    from music.infrastructure.cache.sqlite_music_cache import SQLiteMusicCache
 
     cache = SQLiteMusicCache(tmp_path / "metadata-cache.sqlite3")
     provider = "YouTube"
     url = "https://www.youtube.com/watch?v=resolvedartist1"
 
     cache.set_search(
-        "audio_raw:v2:combined",
+        "audio_raw:v3:combined",
         "resolved-query",
         5,
-        [{
-            "title": "Song",
-            "artist": "Artist",
-            "url": url,
-            "duration": 180,
-            "source": provider,
-            "track_id": "resolvedartist1",
-        }],
+        [
+            {
+                "title": "Song",
+                "artist": "Artist",
+                "url": url,
+                "duration": 180,
+                "source": provider,
+                "track_id": "resolvedartist1",
+            }
+        ],
     )
     cache.set_search(
-        "audio_raw:v2:combined",
+        "audio_raw:v3:combined",
         "raw-query",
         5,
-        [{
-            "title": "Song",
-            "artist": None,
-            "uploader": "Fan Channel",
-            "url": url,
-            "duration": None,
-            "source": provider,
-            "track_id": "resolvedartist1",
-            "is_flat": True,
-            "raw_metadata": {"id": "resolvedartist1"},
-        }],
+        [
+            {
+                "title": "Song",
+                "artist": None,
+                "uploader": "Fan Channel",
+                "url": url,
+                "duration": None,
+                "source": provider,
+                "track_id": "resolvedartist1",
+                "is_flat": True,
+                "raw_metadata": {"id": "resolvedartist1"},
+            }
+        ],
     )
 
     metadata = cache.get_track_metadata(
@@ -2603,7 +2281,6 @@ def test_raw_cache_update_does_not_erase_resolved_artist_or_duration(tmp_path):
 
     assert metadata["artist"] == "Artist"
     assert metadata["duration"] == 180
-
 
 
 def test_lyric_candidate_flat_uploader_is_resolved_before_artist_acceptance():
@@ -2645,6 +2322,72 @@ def test_lyric_candidate_flat_uploader_is_resolved_before_artist_acceptance():
     service._extract_candidate_metadata.assert_called_once()
 
 
+def test_search_candidates_with_fallback_passes_deadline_to_metadata_resolution():
+    from unittest.mock import Mock
+
+    service = MusicService()
+    raw_track = {
+        "title": "Halo",
+        "artist": None,
+        "uploader": "Fan Upload Channel",
+        "channel": "Fan Upload Channel",
+        "url": "https://www.youtube.com/watch?v=fallbackdeadline",
+        "source": "YouTube",
+        "is_flat": True,
+    }
+    service._search_youtube = Mock(return_value=[raw_track])
+    service._search_soundcloud = Mock(return_value=[])
+    service._extract_candidate_metadata = Mock(
+        return_value={
+            "artist": "Beyonce",
+            "uploader": "Fan Upload Channel",
+            "channel": "Fan Upload Channel",
+            "duration": 220.0,
+            "is_flat": False,
+        }
+    )
+    from dataclasses import replace
+    from music.application.candidate_search import CandidateSearch
+
+    service._candidate_search_component = CandidateSearch(
+        replace(
+            service._candidate_search_component._dependencies,
+            track_identity_resolver=None,
+        )
+    )
+    service.search_with_discovery = lambda *_args, **_kwargs: None
+
+    original_resolver = service._resolve_flat_candidate_metadata
+    observed_deadlines = []
+
+    def resolve_with_deadline(candidates, cancel_event=None, *, deadline=None):
+        observed_deadlines.append(deadline)
+        return original_resolver(
+            candidates,
+            cancel_event,
+            deadline=deadline,
+        )
+
+    service._resolve_flat_candidate_metadata = resolve_with_deadline
+
+    try:
+        results = service.search_candidates_with_fallback(
+            [{"artist": "Beyonce", "title": "Halo"}],
+            "Beyonce Halo",
+            max_results=3,
+        )
+    finally:
+        service.shutdown()
+
+    assert results
+    assert observed_deadlines
+    assert all(
+        isinstance(deadline, (int, float)) and deadline > 0
+        for deadline in observed_deadlines
+    )
+    service._extract_candidate_metadata.assert_called_once()
+
+
 def test_lyric_candidate_rejects_flat_result_after_wrong_artist_is_resolved():
     from unittest.mock import Mock
 
@@ -2682,7 +2425,6 @@ def test_lyric_candidate_rejects_flat_result_after_wrong_artist_is_resolved():
     service._extract_candidate_metadata.assert_called_once()
 
 
-
 def test_lyric_candidate_search_stops_if_cancelled_during_phase_b():
     import threading
     from unittest.mock import Mock
@@ -2718,7 +2460,6 @@ def test_lyric_candidate_search_stops_if_cancelled_during_phase_b():
     assert result is None
 
 
-
 def test_search_candidates_accepts_genius_candidate_without_artist():
     from unittest.mock import Mock
 
@@ -2727,7 +2468,8 @@ def test_search_candidates_accepts_genius_candidate_without_artist():
     service._search_soundcloud = Mock(return_value=[])
     try:
         result = service.search_candidates(
-            [{"title": "Long Distinctive Song Name"}], max_results=2,
+            [{"title": "Long Distinctive Song Name"}],
+            max_results=2,
         )
     finally:
         service.shutdown()
@@ -2752,44 +2494,51 @@ def test_candidate_provider_admission_is_bounded_and_released_on_submit_error():
         service.shutdown()
 
 
-
 def test_candidate_search_starts_with_three_highest_ranked_candidates():
     from unittest.mock import Mock
 
     service = MusicService()
     calls = []
+
     def provider(query, _max_results, cancel_event=None):
         calls.append(query)
         return []
+
     service._search_youtube = Mock(side_effect=provider)
     service._search_soundcloud = Mock(side_effect=provider)
     candidates = [
-        {"artist": "Artist", "title": f"Song {index}"}
-        for index in range(1, 6)
+        {"artist": "Artist", "title": f"Song {index}"} for index in range(1, 6)
     ]
     try:
         service.search_candidates(candidates, max_results=2)
     finally:
         service.shutdown()
 
-    assert sorted(calls[:6]) == sorted([
-        "Artist Song 1", "Artist Song 1",
-        "Artist Song 2", "Artist Song 2",
-        "Artist Song 3", "Artist Song 3",
-    ])
+    assert sorted(calls[:6]) == sorted(
+        [
+            "Artist Song 1",
+            "Artist Song 1",
+            "Artist Song 2",
+            "Artist Song 2",
+            "Artist Song 3",
+            "Artist Song 3",
+        ]
+    )
 
 
 def test_search_candidates_does_not_treat_provider_labels_as_artist_evidence():
     service = MusicService()
     try:
-        service._search_youtube = lambda query, max_results, **_kwargs: [{
-            "title": "Halo",
-            "artist": "YouTube",
-            "channel": "YouTube",
-            "is_flat": False,
-            "url": "https://youtube.com/provider-label-is-not-artist",
-            "source": "YouTube",
-        }]
+        service._search_youtube = lambda query, max_results, **_kwargs: [
+            {
+                "title": "Halo",
+                "artist": "YouTube",
+                "channel": "YouTube",
+                "is_flat": False,
+                "url": "https://youtube.com/provider-label-is-not-artist",
+                "source": "YouTube",
+            }
+        ]
         service._search_soundcloud = lambda query, max_results, **_kwargs: []
 
         result = service.search_candidates(
@@ -2802,27 +2551,21 @@ def test_search_candidates_does_not_treat_provider_labels_as_artist_evidence():
     assert result is None
 
 
-def test_parsed_soundcloud_artist_survives_metadata_enrichment():
+def test_parsed_soundcloud_artist_survives_candidate_ranking():
     service = MusicService()
     service._resolve_flat_candidate_metadata = lambda results, cancel_event=None: results
-    service._enrich_youtube_metadata = lambda results, cancel_event=None: [
-        {
-            **item,
-            "artist": "SoundCloud",
-            "title": item["title"],
-        }
-        for item in results
-    ]
 
     try:
         results = service._rank_raw_candidates(
-            [{
-                "title": "Mimimamumu мимимамуму „Я трахал суку, ей было 40“",
-                "artist": "SoundCloud",
-                "url": "https://soundcloud.com/artist/track",
-                "source": "SoundCloud",
-                "is_flat": True,
-            }],
+            [
+                {
+                    "title": "Mimimamumu мимимамуму „Я трахал суку, ей было 40“",
+                    "artist": "SoundCloud",
+                    "url": "https://soundcloud.com/artist/track",
+                    "source": "SoundCloud",
+                    "is_flat": True,
+                }
+            ],
             "Я трахал суку",
             expected=None,
             max_results=5,
@@ -2847,7 +2590,7 @@ def test_youtube_age_restriction_does_not_disable_provider_for_session(
     failure_reasons = []
 
     try:
-        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+        with patch("music.bootstrap.runtime.yt_dlp.YoutubeDL") as mocked_ydl:
             instance = mocked_ydl.return_value.__enter__.return_value
             instance.download.side_effect = yt_dlp.utils.DownloadError(
                 "Sign in to confirm your age."
@@ -2885,26 +2628,20 @@ def test_candidate_search_preserves_parsed_artist_through_metadata_resolution():
 
     def resolve_metadata(items, cancel_event=None):
         return [
-            {**item, "artist": "SoundCloud", "title": provider_title}
-            for item in items
-        ]
-
-    def enrich_metadata(items, cancel_event=None):
-        return [
-            {**item, "artist": "SoundCloud", "title": provider_title}
-            for item in items
+            {**item, "artist": "SoundCloud", "title": provider_title} for item in items
         ]
 
     service._submit_candidate_provider = submit_provider
     service._resolve_flat_candidate_metadata = resolve_metadata
-    service._enrich_youtube_metadata = enrich_metadata
 
     try:
         results = service.search_candidates(
-            [{
-                "artist": "Mimimamumu мимимамуму",
-                "title": "Я трахал суку, ей было 40",
-            }],
+            [
+                {
+                    "artist": "Mimimamumu мимимамуму",
+                    "title": "Я трахал суку, ей было 40",
+                }
+            ],
             max_results=5,
         )
     finally:
@@ -2914,3 +2651,334 @@ def test_candidate_search_preserves_parsed_artist_through_metadata_resolution():
     assert results[0]["artist"] == "Mimimamumu мимимамуму"
     assert results[0]["title"] == "Я трахал суку, ей было 40"
     assert results[0]["provider_title"] == provider_title
+
+
+def test_search_candidates_drops_title_mismatch_instead_of_returning_alternative():
+    service = MusicService()
+    service._search_youtube = lambda *_args, **_kwargs: [
+        {
+            "title": "Completely Different Recording",
+            "artist": "Beyonce",
+            "url": "https://youtube.com/watch?v=wrongtitle123",
+            "source": "YouTube",
+            "is_flat": False,
+        }
+    ]
+    service._search_soundcloud = lambda *_args, **_kwargs: []
+    service._extract_candidate_metadata = lambda *_args, **_kwargs: None
+    try:
+        result = service.search_candidates(
+            [{"artist": "Beyonce", "title": "Halo"}],
+            max_results=3,
+        )
+    finally:
+        service.shutdown()
+    assert result is None
+
+
+def test_search_candidates_drops_uncertain_exact_title_without_artist():
+    service = MusicService()
+    service._search_youtube = lambda *_args, **_kwargs: [
+        {
+            "title": "Halo",
+            "artist": None,
+            "url": "https://youtube.com/watch?v=uncertainhalo123",
+            "source": "YouTube",
+            "is_flat": True,
+        }
+    ]
+    service._search_soundcloud = lambda *_args, **_kwargs: []
+    service._extract_candidate_metadata = lambda *_args, **_kwargs: None
+    try:
+        result = service.search_candidates(
+            [{"artist": "Beyonce", "title": "Halo"}],
+            max_results=3,
+        )
+    finally:
+        service.shutdown()
+    assert result is None
+
+
+def test_filter_unwanted_music_versions_and_allow_only_the_requested_variant():
+    tracks = [
+        {"title": "Song (Cover)", "url": "cover"},
+        {"title": "Song (Remix)", "url": "remix"},
+        {"title": "Song (Live)", "url": "live"},
+        {"title": "Song Slowed", "url": "slowed"},
+        {"title": "Song Sped Up", "url": "sped-up"},
+        {"title": "Song Nightcore", "url": "nightcore"},
+        {"title": "Song Karaoke", "url": "karaoke"},
+        {"title": "Song Instrumental", "url": "instrumental"},
+        {"title": "Song Bass Boosted", "url": "bass-boosted"},
+        {"title": "Song Reverb", "url": "reverb"},
+        {"title": "Song 8D Audio", "url": "8d"},
+        {"title": "Song (Official Audio)", "url": "original"},
+    ]
+    filtered = MusicService._filter_unwanted_variants(tracks, "Artist Song")
+    assert [item["url"] for item in filtered] == ["original"]
+
+    requested_remix = MusicService._filter_unwanted_variants(
+        tracks,
+        "Artist Song remix",
+    )
+    assert [item["url"] for item in requested_remix] == ["remix", "original"]
+
+    requested_cover = MusicService._filter_unwanted_variants(
+        tracks,
+        "Artist Song cover",
+    )
+    assert [item["url"] for item in requested_cover] == ["cover", "original"]
+
+
+def test_fallback_does_not_promote_uncertain_direct_results():
+    service = MusicService()
+    service.search_candidates = lambda *_args, **_kwargs: None
+    service.search_with_discovery = lambda *_args, **_kwargs: [
+        {
+            "title": "Halo",
+            "artist": None,
+            "title_match": True,
+            "identity_status": "uncertain",
+            "url": "https://youtube.com/watch?v=uncertainfallback123",
+            "source": "YouTube",
+        }
+    ]
+    try:
+        result = service.search_candidates_with_fallback(
+            [{"artist": "Beyonce", "title": "Halo"}],
+            "Beyonce - Halo",
+            max_results=3,
+        )
+    finally:
+        service.shutdown()
+    assert result is None
+
+
+def test_candidate_search_notifies_when_extended_search_is_needed(monkeypatch):
+    import music.bootstrap.runtime as music_module
+
+    service = MusicService()
+    monkeypatch.setattr(music_module, "CANDIDATE_SEARCH_TIMEOUT", 0.25)
+    monkeypatch.setattr(music_module, "CANDIDATE_SEARCH_PRIMARY_TIMEOUT", 0.01)
+    service._search_youtube = lambda query, max_results, **kwargs: []
+    service._search_soundcloud = lambda query, max_results, **kwargs: []
+    notifications = []
+
+    try:
+        result = service.search_candidates(
+            [{"artist": "Artist", "title": "Song"}],
+            progress_callback=lambda: notifications.append("extended"),
+        )
+    finally:
+        service.shutdown()
+
+    assert result is None
+    assert notifications == ["extended"]
+
+
+def test_music_service_shutdown_keeps_nested_candidate_pool_open_until_search_drains():
+    import threading
+
+    service = MusicService()
+    orchestration_started = threading.Event()
+    allow_candidate_submit = threading.Event()
+    search_shutdown_started = threading.Event()
+    shutdown_errors = []
+
+    def orchestration():
+        orchestration_started.set()
+        assert allow_candidate_submit.wait(timeout=2)
+        future = service._submit_candidate_provider(lambda: "candidate-complete")
+        return None if future is None else future.result(timeout=2)
+
+    outer_future = service._task_supervisor.submit(
+        service._orchestration_executor,
+        orchestration,
+    )
+    assert orchestration_started.wait(timeout=1)
+
+    original_begin_shutdown = service._task_supervisor.begin_shutdown
+
+    def observe_begin_shutdown(*args, **kwargs):
+        search_shutdown_started.set()
+        return original_begin_shutdown(*args, **kwargs)
+
+    service._task_supervisor.begin_shutdown = observe_begin_shutdown
+
+    def shutdown_service():
+        try:
+            service.shutdown()
+        except Exception as exc:
+            shutdown_errors.append(exc)
+
+    shutdown_thread = threading.Thread(target=shutdown_service)
+    shutdown_thread.start()
+    assert search_shutdown_started.wait(timeout=1)
+    allow_candidate_submit.set()
+    shutdown_thread.join(timeout=3)
+
+    assert not shutdown_thread.is_alive()
+    assert shutdown_errors == []
+    assert outer_future.result(timeout=1) == "candidate-complete"
+
+
+def test_explicit_search_rejects_generic_exact_title_without_artist_metadata():
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    service = MusicService()
+    soundcloud = Future()
+    youtube = Future()
+    soundcloud.set_result([])
+    youtube.set_result(
+        [
+            {
+                "title": "Halo",
+                "artist": None,
+                "uploader": "Fan Upload Channel",
+                "channel": "Fan Upload Channel",
+                "is_flat": True,
+                "url": "https://youtube.com/watch?v=unknown-halo",
+                "source": "YouTube",
+            }
+        ]
+    )
+    service._provider_io_executor.submit = Mock(side_effect=[soundcloud, youtube])
+    service._resolve_flat_candidate_metadata = lambda items, **_kwargs: items
+
+    try:
+        results = service.search(
+            "Beyonce Halo",
+            expected={"artist": "Beyonce", "title": "Halo"},
+        )
+    finally:
+        service.shutdown()
+
+    assert results is None
+
+
+def test_explicit_search_allows_exact_distinctive_title_without_artist_metadata():
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    service = MusicService()
+    soundcloud = Future()
+    youtube = Future()
+    soundcloud.set_result([])
+    youtube.set_result(
+        [
+            {
+                "title": "Long Distinctive Song Name",
+                "artist": None,
+                "uploader": "Fan Upload Channel",
+                "channel": "Fan Upload Channel",
+                "is_flat": True,
+                "url": "https://youtube.com/watch?v=distinctive-title",
+                "source": "YouTube",
+            }
+        ]
+    )
+    service._provider_io_executor.submit = Mock(side_effect=[soundcloud, youtube])
+    service._resolve_flat_candidate_metadata = lambda items, **_kwargs: items
+
+    try:
+        results = service.search(
+            "Beyonce Long Distinctive Song Name",
+            expected={
+                "artist": "Beyonce",
+                "title": "Long Distinctive Song Name",
+            },
+        )
+    finally:
+        service.shutdown()
+
+    assert results is not None
+    assert len(results) == 1
+    assert results[0]["identity_status"] == "confirmed"
+    assert results[0]["identity_reason"] == "exact_distinctive_title"
+
+
+def test_music_service_shutdown_closes_task_supervisor_admission():
+    service = MusicService()
+
+    service.shutdown()
+
+    late_future = service._task_supervisor.submit(
+        service._provider_io_executor,
+        lambda: "must not run",
+    )
+
+    assert late_future.cancelled()
+
+
+def test_flat_metadata_deadline_signals_running_extraction_cancellation(monkeypatch):
+    import music.infrastructure.providers.yt_dlp_metadata as metadata_module
+    from concurrent.futures import Future
+
+    service = MusicService()
+    clock = [0.0]
+    pending = Future()
+    captured = {}
+
+    monkeypatch.setattr(metadata_module.time, "monotonic", lambda: clock[0])
+
+    def submit(_executor, _function, _candidate, cancel_event):
+        captured["cancel_event"] = cancel_event
+        return pending
+
+    def wait_after_deadline(futures, timeout=None, return_when=None):
+        clock[0] = 3.0
+        return set(), set(futures)
+
+    monkeypatch.setattr(service, "_submit_with_context", submit)
+    monkeypatch.setattr(metadata_module, "wait", wait_after_deadline)
+
+    try:
+        result = service._resolve_flat_candidate_metadata(
+            [
+                {
+                    "artist": None,
+                    "title": "Song",
+                    "url": "https://www.youtube.com/watch?v=flatmetadata",
+                    "source": "YouTube",
+                    "is_flat": True,
+                }
+            ]
+        )
+    finally:
+        service.shutdown()
+
+    assert result[0]["is_flat"] is True
+    assert captured["cancel_event"].is_set()
+    assert pending.cancelled()
+
+
+def test_music_service_shutdown_is_bounded_and_keeps_cache_open_for_active_work():
+    import threading
+    from unittest.mock import Mock
+
+    service = MusicService()
+    started = threading.Event()
+    release = threading.Event()
+    cache = Mock()
+    service._music_cache = cache
+
+    def blocked_provider_work():
+        started.set()
+        assert release.wait(timeout=2.0)
+
+    future = service._task_supervisor.submit(
+        service._provider_io_executor,
+        blocked_provider_work,
+    )
+    assert started.wait(timeout=1.0)
+
+    try:
+        assert service.shutdown(wait_timeout=0.01) is False
+        cache.close.assert_not_called()
+    finally:
+        release.set()
+
+    assert future.result(timeout=1.0) is None
+    assert service.shutdown(wait_timeout=0.0) is True
+    cache.close.assert_called_once()

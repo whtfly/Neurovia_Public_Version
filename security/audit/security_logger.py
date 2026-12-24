@@ -19,8 +19,15 @@ class SecurityLogger:
     """
 
     _ALLOWED_CATEGORIES = {
-        "ACCESS", "COMMAND", "NETWORK", "PROCESS", "FIREWALL",
-        "STORAGE", "SERVICE", "SYSTEM", "REQUEST",
+        "ACCESS",
+        "COMMAND",
+        "NETWORK",
+        "PROCESS",
+        "FIREWALL",
+        "STORAGE",
+        "SERVICE",
+        "SYSTEM",
+        "REQUEST",
     }
     _ALLOWED_SEVERITIES = {"INFO", "WARNING", "ERROR", "CRITICAL"}
     _ALLOWED_OUTCOMES = {"ALLOWED", "DENIED", "DETECTED", "FAILED", "COMPLETED"}
@@ -119,7 +126,10 @@ class SecurityLogger:
         limit = max(1, min(int(limit), 25))
         category_filter = category.upper() if category else None
         severity_filter = minimum_severity.upper() if minimum_severity else None
-        if category_filter is not None and category_filter not in self._ALLOWED_CATEGORIES:
+        if (
+            category_filter is not None
+            and category_filter not in self._ALLOWED_CATEGORIES
+        ):
             raise ValueError("Unsupported security event category")
         severity_order = {"INFO": 0, "WARNING": 1, "ERROR": 2, "CRITICAL": 3}
         if severity_filter is not None and severity_filter not in severity_order:
@@ -164,7 +174,8 @@ class SecurityLogger:
                     continue
                 if (
                     severity_filter
-                    and severity_order[event["severity"]] < severity_order[severity_filter]
+                    and severity_order[event["severity"]]
+                    < severity_order[severity_filter]
                 ):
                     continue
                 events.append(event)
@@ -176,13 +187,24 @@ class SecurityLogger:
     def _sanitize_metadata(cls, metadata: dict[str, Any]) -> dict[str, Any]:
         """Ограничивает объём метаданных и отклоняет поля, которые могут содержать секреты или содержимое сообщений."""
         forbidden_exact = {
-            "text", "message", "body", "content", "password",
-            "secret", "api_key", "authorization", "credential",
+            "text",
+            "message",
+            "body",
+            "content",
+            "password",
+            "secret",
+            "api_key",
+            "authorization",
+            "credential",
             "credentials",
         }
         forbidden_fragments = (
-            "token", "password", "secret", "api_key",
-            "authorization", "credential",
+            "token",
+            "password",
+            "secret",
+            "api_key",
+            "authorization",
+            "credential",
         )
         sensitive_suffixes = ("_text", "_body", "_content")
         safe: dict[str, Any] = {}
@@ -195,5 +217,7 @@ class SecurityLogger:
             ):
                 continue
             if isinstance(value, (str, int, float, bool)) or value is None:
-                safe[str(key)[:64]] = str(value)[:200] if isinstance(value, str) else value
+                safe[str(key)[:64]] = (
+                    str(value)[:200] if isinstance(value, str) else value
+                )
         return safe

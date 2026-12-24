@@ -211,6 +211,32 @@ class SQLiteGroqQuotaStore:
     def _effective_limit(value: int, safety_margin: float) -> int:
         return max(1, int(value * safety_margin))
 
+    @staticmethod
+    def _count_calls_since_header(
+        connection: sqlite3.Connection,
+        model: str,
+        observed_event_id: int,
+        observed_dispatch_order: int | None,
+    ) -> int:
+        """Count reservations not represented by the latest provider header."""
+        if observed_dispatch_order is None:
+            query = """
+                SELECT COUNT(*) FROM groq_quota_reservations
+                WHERE model = ? AND event_id > ?
+            """
+            parameters = (model, observed_event_id)
+        else:
+            query = """
+                SELECT COUNT(*) FROM groq_quota_reservations
+                WHERE model = ?
+                  AND (
+                      status IN ('reserved', 'unknown')
+                      OR dispatch_order > ?
+                  )
+            """
+            parameters = (model, observed_dispatch_order)
+        return connection.execute(query, parameters).fetchone()[0]
+
     def reserve(
         self,
         *,
@@ -297,9 +323,19 @@ class SQLiteGroqQuotaStore:
                         """,
                         (model, minute_start),
                     ).fetchone()[0]
-                    self._reject(connection, model, "requests_per_minute", max(1.0, 60 - (now - oldest)))
+                    self._reject(
+                        connection,
+                        model,
+                        "requests_per_minute",
+                        max(1.0, 60 - (now - oldest)),
+                    )
                 if request_count_day >= effective_rpd:
-                    self._reject(connection, model, "requests_per_day", self._seconds_to_midnight(now))
+                    self._reject(
+                        connection,
+                        model,
+                        "requests_per_day",
+                        self._seconds_to_midnight(now),
+                    )
                 if tokens_minute + estimated_tokens > effective_tpm:
                     if estimated_tokens > effective_tpm:
                         self._reject(connection, model, "tokens_per_minute", None)
@@ -322,33 +358,29 @@ class SQLiteGroqQuotaStore:
                             break
                     self._reject(connection, model, "tokens_per_minute", retry_after)
                 if tokens_day + estimated_tokens > effective_tpd:
-                    self._reject(connection, model, "tokens_per_day", self._seconds_to_midnight(now))
+                    self._reject(
+                        connection,
+                        model,
+                        "tokens_per_day",
+                        self._seconds_to_midnight(now),
+                    )
 
                 if state and state[1] is not None:
                     observed_event_id = state[2] or 0
                     if state[5] is not None and state[5] > now and state[4] is not None:
-                        if state[9] is None:
-                            calls_since_header = connection.execute(
-                                """
-                                SELECT COUNT(*) FROM groq_quota_reservations
-                                WHERE model = ? AND event_id > ?
-                                """,
-                                (model, observed_event_id),
-                            ).fetchone()[0]
-                        else:
-                            calls_since_header = connection.execute(
-                                """
-                                SELECT COUNT(*) FROM groq_quota_reservations
-                                WHERE model = ?
-                                  AND (
-                                      status IN ('reserved', 'unknown')
-                                      OR dispatch_order > ?
-                                  )
-                                """,
-                                (model, state[9]),
-                            ).fetchone()[0]
+                        calls_since_header = self._count_calls_since_header(
+                            connection,
+                            model,
+                            observed_event_id,
+                            state[9],
+                        )
                         if state[4] - calls_since_header <= 0:
-                            self._reject(connection, model, "provider_requests_remaining", state[5] - now)
+                            self._reject(
+                                connection,
+                                model,
+                                "provider_requests_remaining",
+                                state[5] - now,
+                            )
                     if state[8] is not None and state[8] > now and state[7] is not None:
                         if state[9] is None:
                             tokens_since_header = connection.execute(
@@ -373,7 +405,12 @@ class SQLiteGroqQuotaStore:
                                 (model, state[9]),
                             ).fetchone()[0]
                         if state[7] - tokens_since_header < estimated_tokens:
-                            self._reject(connection, model, "provider_tokens_remaining", state[8] - now)
+                            self._reject(
+                                connection,
+                                model,
+                                "provider_tokens_remaining",
+                                state[8] - now,
+                            )
 
                 reserved_tokens = estimated_tokens
                 reserved_audio = 0.0
@@ -410,8 +447,12 @@ class SQLiteGroqQuotaStore:
                 ).fetchone()[0]
                 effective_rpm = self._effective_limit(limits["rpm"], safety_margin)
                 effective_rpd = self._effective_limit(limits["rpd"], safety_margin)
-                effective_hour = self._effective_limit(limits["audio_hour"], safety_margin)
-                effective_day = self._effective_limit(limits["audio_day"], safety_margin)
+                effective_hour = self._effective_limit(
+                    limits["audio_hour"], safety_margin
+                )
+                effective_day = self._effective_limit(
+                    limits["audio_day"], safety_margin
+                )
                 if state:
                     if state[3] is not None:
                         effective_rpm = min(
@@ -424,26 +465,12 @@ class SQLiteGroqQuotaStore:
                         and state[5] > now
                         and state[4] is not None
                     ):
-                        if state[9] is None:
-                            calls_since_header = connection.execute(
-                                """
-                                SELECT COUNT(*) FROM groq_quota_reservations
-                                WHERE model = ? AND event_id > ?
-                                """,
-                                (model, state[2] or 0),
-                            ).fetchone()[0]
-                        else:
-                            calls_since_header = connection.execute(
-                                """
-                                SELECT COUNT(*) FROM groq_quota_reservations
-                                WHERE model = ?
-                                  AND (
-                                      status IN ('reserved', 'unknown')
-                                      OR dispatch_order > ?
-                                  )
-                                """,
-                                (model, state[9]),
-                            ).fetchone()[0]
+                        calls_since_header = self._count_calls_since_header(
+                            connection,
+                            model,
+                            state[2] or 0,
+                            state[9],
+                        )
                         if state[4] - calls_since_header <= 0:
                             self._reject(
                                 connection,
@@ -459,15 +486,33 @@ class SQLiteGroqQuotaStore:
                         """,
                         (model, minute_start),
                     ).fetchone()[0]
-                    self._reject(connection, model, "requests_per_minute", max(1.0, 60 - (now - oldest)))
+                    self._reject(
+                        connection,
+                        model,
+                        "requests_per_minute",
+                        max(1.0, 60 - (now - oldest)),
+                    )
                 if whisper_requests_day >= effective_rpd:
-                    self._reject(connection, model, "requests_per_day", self._seconds_to_midnight(now))
+                    self._reject(
+                        connection,
+                        model,
+                        "requests_per_day",
+                        self._seconds_to_midnight(now),
+                    )
                 if audio_seconds > effective_hour:
                     self._reject(connection, model, "audio_seconds_per_hour", 3600.0)
                 if seconds_hour + audio_seconds > effective_hour:
                     self._reject(connection, model, "audio_seconds_per_hour", 3600.0)
-                if audio_seconds > effective_day or seconds_day + audio_seconds > effective_day:
-                    self._reject(connection, model, "audio_seconds_per_day", self._seconds_to_midnight(now))
+                if (
+                    audio_seconds > effective_day
+                    or seconds_day + audio_seconds > effective_day
+                ):
+                    self._reject(
+                        connection,
+                        model,
+                        "audio_seconds_per_day",
+                        self._seconds_to_midnight(now),
+                    )
                 reserved_tokens = 0
                 reserved_audio = audio_seconds
             else:
@@ -846,9 +891,7 @@ class GroqQuotaExceeded(RuntimeError):
         self.model = model
         self.reason = reason
         self.retry_after = (
-            max(1.0, float(retry_after))
-            if retry_after is not None
-            else None
+            max(1.0, float(retry_after)) if retry_after is not None else None
         )
         message = f"Лимит Groq для модели {model} исчерпан ({reason})."
         if self.retry_after is not None:

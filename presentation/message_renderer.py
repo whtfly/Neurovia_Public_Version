@@ -37,9 +37,7 @@ class MessageRenderer:
         current_length = 0
         for char in text:
             char_length = 2 if ord(char) > 0xFFFF else 1
-            inside_code = any(
-                start <= offset < end for start, end in protected_ranges
-            )
+            inside_code = any(start <= offset < end for start, end in protected_ranges)
             if char == "\n":
                 output.append(char)
                 current_length = 0
@@ -106,8 +104,7 @@ class MessageRenderer:
         """Return text chunks plus per-chunk Telegram entities when supported."""
         if not markdown:
             return [
-                (chunk, None, None)
-                for chunk in split_plain_text(text, self.max_length)
+                (chunk, None, None) for chunk in split_plain_text(text, self.max_length)
             ]
 
         converter = getattr(telegramify_markdown, "convert", None)
@@ -184,8 +181,7 @@ class MessageRenderer:
             ]
 
         chunks = [
-            chunk for chunk in chunks
-            if isinstance(chunk[0], str) and chunk[0].strip()
+            chunk for chunk in chunks if isinstance(chunk[0], str) and chunk[0].strip()
         ]
         sent_messages = []
         total = len(chunks)
@@ -197,9 +193,8 @@ class MessageRenderer:
                     "parse_mode": parse_mode,
                     "reply_markup": markup,
                 }
-                if (
-                    parse_mode == "MarkdownV2"
-                    and getattr(self.bot, "_neurovia_message_safety_installed", False)
+                if parse_mode == "MarkdownV2" and getattr(
+                    self.bot, "_neurovia_message_safety_installed", False
                 ):
                     # Let this renderer retry a Telegram Markdown parse error
                     # as plain text instead of the shared delivery fallback.

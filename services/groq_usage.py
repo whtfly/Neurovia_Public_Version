@@ -3,6 +3,7 @@
 import logging
 import threading
 import time
+from concurrent.futures import Future
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 
@@ -24,6 +25,7 @@ _quota_manager = None
 _quota_manager_lock = threading.Lock()
 _quota_alert_lock = threading.Lock()
 _quota_alert_callback = None
+_quota_alert_dispatcher = None
 _quota_alerted_windows = {}
 _last_quota_rejection = None
 
@@ -38,6 +40,34 @@ def set_quota_alert_callback(callback) -> None:
     global _quota_alert_callback
     with _quota_alert_lock:
         _quota_alert_callback = callback
+
+
+def set_quota_alert_dispatcher(dispatcher) -> None:
+    """Install an application-owned dispatcher for bounded alert delivery."""
+    global _quota_alert_dispatcher
+    with _quota_alert_lock:
+        _quota_alert_dispatcher = dispatcher
+
+
+def _release_alert_claim(
+    key: tuple,
+    now: float,
+    *,
+    persistent_claimed: bool,
+    quota_manager,
+    alert_key: str,
+) -> None:
+    """Release local and persistent deduplication after an undelivered alert."""
+    with _quota_alert_lock:
+        if _quota_alerted_windows.get(key) == now:
+            _quota_alerted_windows.pop(key, None)
+    if persistent_claimed:
+        try:
+            quota_manager.release_alert(alert_key, now)
+        except Exception:
+            logger.exception(
+                "Не удалось освободить окно неотправленного уведомления о квоте."
+            )
 
 
 def _notify_quota_exceeded(
@@ -64,12 +94,12 @@ def _notify_quota_exceeded(
     if exc.reason == "provider_cooldown":
         return
     period = (
-        datetime.fromtimestamp(now, tz=BOT_TZ).date().isoformat()
-        if daily else None
+        datetime.fromtimestamp(now, tz=BOT_TZ).date().isoformat() if daily else None
     )
     key = (exc.model, exc.reason, source, period)
     with _quota_alert_lock:
         callback = _quota_alert_callback
+        dispatcher = _quota_alert_dispatcher
     if callback is None:
         return
 
@@ -106,32 +136,49 @@ def _notify_quota_exceeded(
         try:
             callback(event)
         except Exception:
-            with _quota_alert_lock:
-                if _quota_alerted_windows.get(key) == now:
-                    _quota_alerted_windows.pop(key, None)
-            if persistent_claimed:
-                try:
-                    quota_manager.release_alert(alert_key, now)
-                except Exception:
-                    logger.exception("Не удалось освободить окно неотправленного уведомления о квоте.")
-            logger.exception("Не удалось отправить уведомление администраторам об исчерпании квоты.")
+            _release_alert_claim(
+                key,
+                now,
+                persistent_claimed=persistent_claimed,
+                quota_manager=quota_manager,
+                alert_key=alert_key,
+            )
+            logger.exception(
+                "Не удалось отправить уведомление администраторам об исчерпании квоты."
+            )
+
+    if dispatcher is None:
+        # Outside an application runtime, deliver inline rather than creating
+        # an unowned daemon thread.
+        deliver()
+        return
 
     try:
-        threading.Thread(
-            target=deliver,
-            name="groq-quota-alert",
-            daemon=True,
-        ).start()
+        future = dispatcher(deliver)
+        if isinstance(future, Future):
+
+            def release_cancelled(completed: Future) -> None:
+                if completed.cancelled():
+                    _release_alert_claim(
+                        key,
+                        now,
+                        persistent_claimed=persistent_claimed,
+                        quota_manager=quota_manager,
+                        alert_key=alert_key,
+                    )
+
+            future.add_done_callback(release_cancelled)
     except Exception:
-        with _quota_alert_lock:
-            if _quota_alerted_windows.get(key) == now:
-                _quota_alerted_windows.pop(key, None)
-        if persistent_claimed:
-            try:
-                quota_manager.release_alert(alert_key, now)
-            except Exception:
-                logger.exception("Не удалось освободить окно уведомления о квоте.")
-        logger.exception("Не удалось запустить поток уведомления администраторов о квоте.")
+        _release_alert_claim(
+            key,
+            now,
+            persistent_claimed=persistent_claimed,
+            quota_manager=quota_manager,
+            alert_key=alert_key,
+        )
+        logger.exception(
+            "Не удалось поставить уведомление о квоте в очередь приложения."
+        )
 
 
 def get_quota_manager() -> GroqQuotaManager:
@@ -174,7 +221,9 @@ def _release_failed_reservation(
     try:
         quota_manager.release_reservation(reservation_id)
     except Exception:
-        logger.exception("Не удалось освободить резерв Groq после подтверждённого отказа.")
+        logger.exception(
+            "Не удалось освободить резерв Groq после подтверждённого отказа."
+        )
 
 
 def _retry_after(exc: Exception) -> float | None:
@@ -256,7 +305,10 @@ def _record_response(
             reservation_id=reservation_id,
         )
     except Exception:
-        logger.warning("Не удалось обновить локальное состояние лимитов Groq из заголовков.", exc_info=True)
+        logger.warning(
+            "Не удалось обновить локальное состояние лимитов Groq из заголовков.",
+            exc_info=True,
+        )
 
     try:
         metrics = get_runtime_metrics()
@@ -299,13 +351,13 @@ def _actual_chat_tokens(response) -> int | None:
     if isinstance(usage, dict):
         value = usage.get("total_tokens")
         if value is None:
-            value = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
+            value = (usage.get("prompt_tokens") or 0) + (
+                usage.get("completion_tokens") or 0
+            )
     else:
         value = getattr(usage, "total_tokens", None)
         if value is None:
-            value = (
-                getattr(usage, "prompt_tokens", 0) or 0
-            ) + (
+            value = (getattr(usage, "prompt_tokens", 0) or 0) + (
                 getattr(usage, "completion_tokens", 0) or 0
             )
     return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -330,11 +382,7 @@ def chat_completion(client, *, track_latency: bool = True, **kwargs):
     try:
         requested_completion = max(
             1,
-            int(
-                requested_completion
-                if requested_completion is not None
-                else 1024
-            ),
+            int(requested_completion if requested_completion is not None else 1024),
         )
     except (TypeError, ValueError):
         requested_completion = 1024

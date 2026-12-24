@@ -104,10 +104,13 @@ class SQLiteDailyReportStore:
 
     @staticmethod
     def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
-        return connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (name,),
-        ).fetchone() is not None
+        return (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (name,),
+            ).fetchone()
+            is not None
+        )
 
     def ensure_backlog(self, today: date) -> None:
         """Create missing report rows from the oldest retained metric day."""
@@ -164,7 +167,8 @@ class SQLiteDailyReportStore:
             excluded_admins = tuple(sorted(self.admin_user_ids))
             admin_filter = (
                 f" AND user_id NOT IN ({','.join('?' for _ in excluded_admins)})"
-                if excluded_admins else ""
+                if excluded_admins
+                else ""
             )
             unique_users = connection.execute(
                 """
@@ -173,7 +177,8 @@ class SQLiteDailyReportStore:
                 WHERE day = ?
                   AND user_id NOT GLOB '*[^0-9]*'
                   AND CAST(user_id AS INTEGER) > 0
-                """ + admin_filter,
+                """
+                + admin_filter,
                 (report_day, *excluded_admins),
             ).fetchone()[0]
             usage = {
@@ -245,9 +250,11 @@ class SQLiteDailyReportStore:
                     WHERE day = ? AND feature = ?
                       AND user_id NOT GLOB '*[^0-9]*'
                       AND CAST(user_id AS INTEGER) > 0
-                    """ + (
+                    """
+                    + (
                         f" AND user_id NOT IN ({','.join('?' for _ in excluded_admins)})"
-                        if excluded_admins else ""
+                        if excluded_admins
+                        else ""
                     ),
                     (report_day, row["feature"], *excluded_admins),
                 ).fetchone()[0]
@@ -285,8 +292,7 @@ class SQLiteDailyReportStore:
                     "mutes": int(moderation_row["mutes"]) if moderation_row else 0,
                     "blocks": int(moderation_row["blocks"]) if moderation_row else 0,
                     "spam_rejections": (
-                        int(moderation_row["spam_rejections"])
-                        if moderation_row else 0
+                        int(moderation_row["spam_rejections"]) if moderation_row else 0
                     ),
                 }
             new_users = 0
@@ -300,7 +306,8 @@ class SQLiteDailyReportStore:
                     (report_day,),
                 ).fetchall()
                 eligible_users = [
-                    row for row in new_user_rows
+                    row
+                    for row in new_user_rows
                     if row["user_id"] not in self.admin_user_ids
                 ]
                 new_users = len(eligible_users)
@@ -308,19 +315,33 @@ class SQLiteDailyReportStore:
                     source = row["first_source"] or "organic"
                     sources[source] = sources.get(source, 0) + 1
             fields = (
-                "requests", "ai_requests", "success", "errors", "delegated",
-                "tokens", "prompt_tokens", "completion_tokens",
+                "requests",
+                "ai_requests",
+                "success",
+                "errors",
+                "delegated",
+                "tokens",
+                "prompt_tokens",
+                "completion_tokens",
             )
             activity = {
                 field: int(metrics[field]) if metrics is not None else 0
                 for field in fields
             }
             admin = {
-                "requests": int(metrics["admin_requests"]) if metrics is not None else 0,
-                "ai_requests": int(metrics["admin_ai_requests"]) if metrics is not None else 0,
+                "requests": int(metrics["admin_requests"])
+                if metrics is not None
+                else 0,
+                "ai_requests": int(metrics["admin_ai_requests"])
+                if metrics is not None
+                else 0,
                 "tokens": int(metrics["admin_tokens"]) if metrics is not None else 0,
-                "prompt_tokens": int(metrics["admin_prompt_tokens"]) if metrics is not None else 0,
-                "completion_tokens": int(metrics["admin_completion_tokens"]) if metrics is not None else 0,
+                "prompt_tokens": int(metrics["admin_prompt_tokens"])
+                if metrics is not None
+                else 0,
+                "completion_tokens": int(metrics["admin_completion_tokens"])
+                if metrics is not None
+                else 0,
                 "by_usage_type": admin_usage,
                 "by_model": admin_models,
                 "feature_usage": admin_features,
@@ -351,11 +372,13 @@ class SQLiteDailyReportStore:
             "admin": admin,
             "product": {
                 "ai_feature_usage": {
-                    name: values for name, values in features.items()
+                    name: values
+                    for name, values in features.items()
                     if name in {"chat", "voice", "photo"}
                 },
                 "feature_usage": {
-                    name: values for name, values in features.items()
+                    name: values
+                    for name, values in features.items()
                     if name not in {"chat", "voice", "photo"}
                 },
             },

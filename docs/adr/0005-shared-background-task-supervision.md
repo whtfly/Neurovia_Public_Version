@@ -15,7 +15,7 @@ Introduce `core.task_supervisor.TaskSupervisor` as a shared lifecycle coordinato
 - The supervisor does not own or replace executors. Existing worker counts, queue policies, provider semaphores, rate limiters, and context propagation remain in their owning components.
 - Application shutdown establishes one monotonic deadline, cancels futures that have not started, and waits for running futures within the remaining budget.
 - If futures remain active after the deadline, dependent services and clients remain open. Python threads are not force-stopped.
-- `MusicTaskQueue` remains a separate fair, bounded queue in this first increment; its existing cancellation and shutdown contract is preserved.
+- `MusicTaskQueue` remains a separate fair, bounded queue in this first increment; its existing cancellation and shutdown contract is preserved. The Top-10 `PopularWorkerPool` is another independently bounded lifecycle owner, stopped through the Telegram registration shutdown callback before the shared music cache and provider clients are closed. It is not part of the TaskSupervisor executor set.
 
 ## Consequences
 

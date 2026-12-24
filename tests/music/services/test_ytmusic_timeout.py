@@ -1,8 +1,8 @@
 import sys
 from types import SimpleNamespace
 
-import services.artist_popular_service as module
-from services.artist_popular_service import ArtistPopularTracksService
+import music.infrastructure.providers.artist_popular_catalog as module
+from music.infrastructure.providers.artist_popular_catalog import ArtistPopularTracksService
 
 
 def test_default_ytmusic_client_uses_bounded_request_timeout(monkeypatch):
@@ -24,11 +24,10 @@ def test_default_ytmusic_client_uses_bounded_request_timeout(monkeypatch):
     )
 
     client, owned_session = ArtistPopularTracksService()._create_client()
-    client.session.request("https://example.test")
+    client.session.request("GET", "https://example.test")
 
     assert owned_session is session
     assert session.request_kwargs["timeout"] == (3.05, 10.0)
-
 
 
 def test_default_ytmusic_session_is_closed_when_lookup_fails(monkeypatch):
@@ -58,7 +57,15 @@ def test_default_ytmusic_session_is_closed_when_lookup_fails(monkeypatch):
     )
 
     import pytest
+
+    service = ArtistPopularTracksService()
+    monkeypatch.setattr(
+        service,
+        "_fetch_itunes_tracks",
+        lambda *_args, **_kwargs: (),
+    )
+
     with pytest.raises(RuntimeError, match="temporary failure"):
-        ArtistPopularTracksService().get_popular_tracks("Radiohead")
+        service.get_popular_tracks("Radiohead")
 
     assert session.closed

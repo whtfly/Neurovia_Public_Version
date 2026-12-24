@@ -1,7 +1,7 @@
 # ADR 0004: Ограниченная очередь музыкальных задач
 
 - Статус: Accepted
-- Область: `services/music_task_queue.py`, музыкальные хендлеры и lifecycle приложения
+- Область: `music/infrastructure/task_queue.py` (исторический compatibility path: `services/music_task_queue.py`), музыкальные хендлеры и lifecycle приложения
 
 ## Контекст
 
@@ -12,6 +12,13 @@
 ## Решение
 
 `MusicTaskQueue` принимает задачи в ограниченную очередь и управляет отдельными worker-потоками. Текущие значения по умолчанию — до 8 worker-потоков и до 100 ожидающих/передаваемых задач; лимиты задаются при создании очереди.
+
+`MusicTaskQueue` и пул Top-10 — разные компоненты. Эта запись описывает
+`MusicTaskQueue` (8 worker / 100 pending по умолчанию). Поиск популярных
+треков использует отдельный `PopularWorkerPool` в
+`music/presentation/telegram/popular_worker_pool.py` (4 worker / 8 pending);
+его lifecycle и per-scope Telegram rendering описаны в
+`docs/MUSIC_ARCHITECTURE.md`.
 
 Политика планирования:
 
@@ -39,3 +46,8 @@
 - Планировщик обеспечивает пользовательскую справедливость, а не строгую глобальную FIFO для всех задач.
 - Ожидающие задачи можно удалить при отмене, но уже выполняющийся Python-код не может быть безопасно принудительно прерван: он должен кооперативно проверять cancellation.
 - Изменения очереди требуют тестов на лимиты, fairness, отмену, освобождение слотов и неполный shutdown.
+
+
+The constructor accepts only positive integer capacities; booleans and
+fractional values are rejected so worker and pending limits cannot silently
+round up through Python's numeric comparisons.

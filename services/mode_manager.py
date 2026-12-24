@@ -23,8 +23,7 @@ class ModeManager:
     """
 
     # Keep this allowlist aligned with MUSIC_PROMPTS and music callback actions.
-    # Lyrics and continuation modes resolve LRCLIB records; read position stays in handler RAM.
-    SUPPORTED_MODES = frozenset({"continue", "lyrics", "search"})
+    SUPPORTED_MODES = frozenset({"lyrics", "popular", "search"})
 
     def __init__(self, ttl_seconds: int = 30 * 60, clock=time.monotonic):
         if ttl_seconds <= 0:
@@ -99,10 +98,10 @@ class ModeManager:
         """Remove every scoped mode belonging to a chat."""
         with self._lock:
             keys = [
-                key for key in self._states
-                if key == chat_id or (
-                    isinstance(key, tuple) and len(key) >= 1 and key[0] == chat_id
-                )
+                key
+                for key in self._states
+                if key == chat_id
+                or (isinstance(key, tuple) and len(key) >= 1 and key[0] == chat_id)
             ]
             for key in keys:
                 self._states.pop(key, None)

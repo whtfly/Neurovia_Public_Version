@@ -12,6 +12,7 @@ def _normalise_track_identity(artist: object, title: object) -> tuple[str, str]:
     """Build a provider-independent identity for a rejected song."""
 
     def normalize(value: object) -> str:
+        """Normalize one identity field for stable artist/title comparison."""
         text = str(value or "").casefold().replace("ё", "е")
         return " ".join(re.sub(r"[^\w\s]", " ", text).split())
 
@@ -21,12 +22,8 @@ def _normalise_track_identity(artist: object, title: object) -> tuple[str, str]:
 def _genius_lyrics_record_id(artist: object, title: object, url: object) -> str:
     """Build a compact stable ID suitable for Telegram callback data."""
     normalized_artist, normalized_title = _normalise_track_identity(artist, title)
-    identity_source = (
-        f"{normalized_artist}\0{normalized_title}\0{str(url or '')}"
-    )
-    return "g" + hashlib.sha256(
-        identity_source.encode("utf-8")
-    ).hexdigest()[:20]
+    identity_source = f"{normalized_artist}\0{normalized_title}\0{str(url or '')}"
+    return "g" + hashlib.sha256(identity_source.encode("utf-8")).hexdigest()[:20]
 
 
 def parse_provider_track_title(title: object) -> tuple[str | None, str]:
@@ -67,6 +64,21 @@ def parse_provider_track_title(title: object) -> tuple[str | None, str]:
     # Strip upload wrappers only; Remix/Live/Slowed are meaningful identity data.
     cleaned = re.sub(
         r"\s*[\[(](?:official\s+(?:audio|video)|lyrics?|visuali[sz]er)[\])]\s*$",
-        "", raw, flags=re.IGNORECASE,
+        "",
+        raw,
+        flags=re.IGNORECASE,
     ).strip()
     return None, cleaned or raw
+
+
+
+def parse_explicit_artist_title(query: object) -> tuple[str, str] | None:
+    """Parse a short, explicitly delimited artist/title query."""
+    normalized = re.sub(r"\s+", " ", str(query or "").strip())
+    if not normalized or len(normalized.split()) > 8:
+        return None
+    match = re.fullmatch(r"(.+?)\s+[-—–]\s+(.+)", normalized)
+    if match is None:
+        return None
+    artist, title = (part.strip() for part in match.groups())
+    return (artist, title) if artist and title else None

@@ -4,8 +4,8 @@ import logging
 import math
 import threading
 from collections.abc import Callable
-from threading import RLock
 from datetime import datetime, timezone
+from threading import RLock
 
 logger = logging.getLogger(__name__)
 
@@ -48,32 +48,51 @@ class PeriodicMaintenanceWorker:
         if (
             not isinstance(interval_seconds, (int, float))
             or isinstance(interval_seconds, bool)
-            or not math.isfinite(interval_seconds)
-            or interval_seconds <= 0
+        ):
+            raise ValueError("interval_seconds must be a finite positive number")
+        try:
+            interval = float(interval_seconds)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(
+                "interval_seconds must be a finite positive number"
+            ) from exc
+        if (
+            not math.isfinite(interval)
+            or interval <= 0
+            or interval > threading.TIMEOUT_MAX
         ):
             raise ValueError("interval_seconds must be a finite positive number")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("name must not be empty")
 
         self._callback = callback
-        self._interval_seconds = float(interval_seconds)
+        self._interval_seconds = interval
         self._name = name
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._stopping = False
+        self._stop_joining = False
 
     def start(self) -> bool:
         """Start the single worker; return False when it is already running."""
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._stopping or (
+                self._thread is not None and self._thread.is_alive()
+            ):
                 return False
             self._stop_event.clear()
-            self._thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._run,
                 name=self._name,
                 daemon=True,
             )
-            self._thread.start()
+            self._thread = thread
+            try:
+                thread.start()
+            except Exception:
+                self._thread = None
+                raise
             return True
 
     def stop(self, timeout: float = 5.0) -> bool:
@@ -81,31 +100,54 @@ class PeriodicMaintenanceWorker:
         if (
             not isinstance(timeout, (int, float))
             or isinstance(timeout, bool)
-            or not math.isfinite(timeout)
+        ):
+            raise ValueError("timeout must be a finite non-negative number")
+        try:
+            timeout = float(timeout)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(
+                "timeout must be a finite non-negative number"
+            ) from exc
+        if (
+            not math.isfinite(timeout)
             or timeout < 0
+            or timeout > threading.TIMEOUT_MAX
         ):
             raise ValueError("timeout must be a finite non-negative number")
         with self._lock:
-            self._stop_event.set()
             thread = self._thread
-        if thread is None:
-            return True
-        if thread is threading.current_thread():
-            return False
-        thread.join(timeout)
-        stopped = not thread.is_alive()
-        if stopped:
+            if thread is None:
+                return not self._stopping
+            self._stop_event.set()
+            self._stopping = True
+            if thread is threading.current_thread():
+                return False
+            self._stop_joining = True
+        try:
+            thread.join(timeout)
+        finally:
             with self._lock:
-                if self._thread is thread:
-                    self._thread = None
+                self._stop_joining = False
+                stopped = not thread.is_alive()
+                if stopped:
+                    if self._thread is thread:
+                        self._thread = None
+                    self._stopping = False
         return stopped
 
     def _run(self) -> None:
-        while not self._stop_event.wait(self._interval_seconds):
-            try:
-                self._callback()
-            except Exception:
-                logger.exception(
-                    "maintenance.worker_failed | worker=%s",
-                    self._name,
-                )
+        try:
+            while not self._stop_event.wait(self._interval_seconds):
+                try:
+                    self._callback()
+                except Exception:
+                    logger.exception(
+                        "maintenance.worker_failed | worker=%s",
+                        self._name,
+                    )
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    if not self._stop_joining:
+                        self._stopping = False

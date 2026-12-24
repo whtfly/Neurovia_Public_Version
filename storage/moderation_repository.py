@@ -48,6 +48,15 @@ class ModerationRepository:
             last_name=last_name,
         )
 
+    def check_access_fast(
+        self,
+        user_id: int,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Read persistent sanctions without changing profile or attempt counters."""
+        return self.store.check_access_fast(user_id, now=now)
+
     def record_incoming_attempt(self, user_id: int, **kwargs) -> dict[str, Any]:
         """Регистрирует входящую попытку пользователя и возвращает её результат."""
         return self.store.record_incoming_attempt(user_id, **kwargs)
@@ -70,7 +79,6 @@ class ModerationRepository:
             now=now,
         )
 
-
     def record_activity(
         self,
         user_id: int,
@@ -82,6 +90,7 @@ class ModerationRepository:
         last_name: str | None = None,
         warning_at: int | None = None,
         enforce_mute: bool = False,
+        count_muted_attempt: bool = True,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Регистрирует активность и при необходимости применяет ограничения."""
@@ -94,6 +103,7 @@ class ModerationRepository:
             last_name=last_name,
             warning_at=warning_at,
             enforce_mute=enforce_mute,
+            count_muted_attempt=count_muted_attempt,
             now=now,
         )
 
@@ -121,7 +131,9 @@ class ModerationRepository:
             now=now,
         )
 
-    def list_recent_users(self, *, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]:
+    def list_recent_users(
+        self, *, limit: int = 20, offset: int = 0
+    ) -> list[dict[str, Any]]:
         """Возвращает страницу недавно активных пользователей."""
         return self.store.list_recent_users(limit=limit, offset=offset)
 
@@ -130,24 +142,34 @@ class ModerationRepository:
         return self.store.count_recent_users()
 
     def list_monthly_users(
-        self, limit: int = 10, offset: int = 0, days: int = 30,
-        *, exclude_user_ids: set[int] | None = None,
+        self,
+        limit: int = 10,
+        offset: int = 0,
+        days: int = 30,
+        *,
+        exclude_user_ids: set[int] | None = None,
         only_user_ids: set[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Возвращает страницу пользователей с опциональной фильтрацией ID."""
         return self.store.list_monthly_users(
-            limit=limit, offset=offset, days=days,
+            limit=limit,
+            offset=offset,
+            days=days,
             exclude_user_ids=exclude_user_ids,
             only_user_ids=only_user_ids,
         )
 
     def count_monthly_users(
-        self, days: int = 30, *, exclude_user_ids: set[int] | None = None,
+        self,
+        days: int = 30,
+        *,
+        exclude_user_ids: set[int] | None = None,
         only_user_ids: set[int] | None = None,
     ) -> int:
         """Возвращает число пользователей с опциональной фильтрацией ID."""
         return self.store.count_monthly_users(
-            days=days, exclude_user_ids=exclude_user_ids,
+            days=days,
+            exclude_user_ids=exclude_user_ids,
             only_user_ids=only_user_ids,
         )
 
@@ -171,15 +193,21 @@ class ModerationRepository:
         """Снимает мут с пользователя и возвращает результат операции."""
         return self.store.unmute_user(user_id, admin_id=admin_id)
 
-    def set_blocked(self, user_id: int, blocked: bool, *, admin_id: int | None = None) -> None:
+    def set_blocked(
+        self, user_id: int, blocked: bool, *, admin_id: int | None = None
+    ) -> None:
         """Устанавливает или снимает блокировку пользователя."""
         self.store.set_blocked(user_id, blocked, admin_id=admin_id)
 
-    def reset_escalation_counter(self, user_id: int, *, admin_id: int | None = None) -> None:
+    def reset_escalation_counter(
+        self, user_id: int, *, admin_id: int | None = None
+    ) -> None:
         """Сбрасывает счётчик нарушений пользователя."""
         self.store.reset_escalation_counter(user_id, admin_id=admin_id)
 
-    def list_blocked_users(self, *, limit: int = 10, offset: int = 0) -> list[dict[str, Any]]:
+    def list_blocked_users(
+        self, *, limit: int = 10, offset: int = 0
+    ) -> list[dict[str, Any]]:
         """Возвращает страницу заблокированных пользователей."""
         return self.store.list_blocked_users(limit=limit, offset=offset)
 

@@ -6,7 +6,16 @@ from unittest.mock import MagicMock
 
 import config
 
-from handlers.music_handlers import register_music_handlers
+from music.presentation.telegram.music_handlers import register_music_handlers as _register_music_handlers
+from music.infrastructure.task_queue import MusicTaskQueue
+
+
+def register_music_handlers(*args, **kwargs):
+    kwargs.setdefault(
+        "task_queue_factory",
+        lambda: MusicTaskQueue(max_workers=4, max_pending=100),
+    )
+    return _register_music_handlers(*args, **kwargs)
 
 
 class FakeBot:
@@ -21,27 +30,29 @@ class FakeBot:
         def register(function):
             self.message_handlers.append((kwargs, function))
             return function
+
         return register
 
     def callback_query_handler(self, **kwargs):
         def register(function):
             self.callback_handlers.append((kwargs, function))
             return function
+
         return register
 
     def send_message(self, chat_id, text, **kwargs):
         self.sent.append((chat_id, text, kwargs))
         message_id = len(self.sent)
-        if text.startswith("Выбери подходящую песню"):
+        if text.startswith(
+            ("Нашёл варианты аудиозаписи", "Нашёл несколько возможных совпадений")
+        ):
             self.result_messages.append((kwargs.get("reply_markup"), message_id))
         return SimpleNamespace(message_id=message_id)
 
     def result_message_id(self, title=None):
         for markup, message_id in reversed(self.result_messages):
             if title is None or (
-                markup
-                and markup.keyboard
-                and title in markup.keyboard[0][0].text
+                markup and markup.keyboard and title in markup.keyboard[0][0].text
             ):
                 return message_id
         raise AssertionError("No matching music result message")
@@ -54,6 +65,23 @@ class FakeBot:
 
     def edit_message_text(self, *args, **kwargs):
         self.edited_messages.append((args, kwargs))
+        text = args[0] if args else kwargs.get("text", "")
+        chat_id = kwargs.get("chat_id")
+        message_id = kwargs.get("message_id")
+        for index in range(len(self.sent) - 1, -1, -1):
+            saved_chat, _saved_text, saved_kwargs = self.sent[index]
+            if saved_chat == chat_id and index + 1 == message_id:
+                self.sent[index] = (saved_chat, text, kwargs)
+                if text.startswith(
+                    (
+                        "Нашёл варианты аудиозаписи",
+                        "Нашёл несколько возможных совпадений",
+                    )
+                ):
+                    self.result_messages.append(
+                        (kwargs.get("reply_markup"), message_id)
+                    )
+                break
         return None
 
     def send_chat_action(self, *_args, **_kwargs):
@@ -78,11 +106,7 @@ def make_handlers(lyrics_service, music_service=None):
     return bot, handlers
 
 
-
-
 def test_cancel_chat_supports_legacy_dict_mode_storage():
-    from handlers.music_handlers import register_music_handlers
-
     bot = FakeBot()
     music_pending = {
         900: "continue",
@@ -148,11 +172,7 @@ def test_cancel_command_restores_main_keyboard():
     assert "музыкальная операция отменена" in response.lower()
     markup = kwargs["reply_markup"]
     assert isinstance(markup, types.ReplyKeyboardMarkup)
-    button_texts = {
-        button["text"]
-        for row in markup.keyboard
-        for button in row
-    }
+    button_texts = {button["text"] for row in markup.keyboard for button in row}
     assert {
         MUSIC_BUTTON,
         POPULAR_BUTTON,
@@ -261,13 +281,15 @@ def test_cancelled_download_removes_partial_temporary_files(tmp_path, monkeypatc
 
     class BlockingMusicService:
         def search(self, query, cancel_event=None):
-            return [{
-                "title": "Test track",
-                "artist": "Test artist",
-                "url": "https://example.com/track",
-                "duration": 120,
-                "source": "Test",
-            }]
+            return [
+                {
+                    "title": "Test track",
+                    "artist": "Test artist",
+                    "url": "https://example.com/track",
+                    "duration": 120,
+                    "source": "Test",
+                }
+            ]
 
         def download(self, url, output_path, cancel_event=None):
             partial = Path(output_path + ".part")
@@ -290,7 +312,7 @@ def test_cancelled_download_removes_partial_temporary_files(tmp_path, monkeypatc
     download_data = None
     while time.monotonic() < deadline and download_data is None:
         for _chat_id, message_text, kwargs in bot.sent:
-            if message_text.startswith("Выбери подходящую песню"):
+            if message_text.startswith("Нашёл варианты аудиозаписи"):
                 markup = kwargs.get("reply_markup")
                 if markup and markup.keyboard:
                     download_data = markup.keyboard[0][0].callback_data
@@ -301,18 +323,19 @@ def test_cancelled_download_removes_partial_temporary_files(tmp_path, monkeypatc
     callback_handler = next(
         function
         for options, function in bot.callback_handlers
-        if options.get("func")
-        and options["func"](SimpleNamespace(data=download_data))
+        if options.get("func") and options["func"](SimpleNamespace(data=download_data))
     )
-    callback_handler(SimpleNamespace(
-        id="callback-1",
-        data=download_data,
-        message=SimpleNamespace(
-            chat=SimpleNamespace(id=900),
-            message_id=bot.result_message_id(),
-        ),
-        from_user=SimpleNamespace(id=900),
-    ))
+    callback_handler(
+        SimpleNamespace(
+            id="callback-1",
+            data=download_data,
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=900),
+                message_id=bot.result_message_id(),
+            ),
+            from_user=SimpleNamespace(id=900),
+        )
+    )
 
     assert started.wait(timeout=1)
     cancel_search(900, actor_id=900)
@@ -325,7 +348,9 @@ def test_cancelled_download_removes_partial_temporary_files(tmp_path, monkeypatc
     assert list(tmp_path.iterdir()) == []
 
 
-def test_successful_audio_upload_remembers_track_for_session_owner(tmp_path, monkeypatch):
+def test_successful_audio_upload_remembers_track_for_session_owner(
+    tmp_path, monkeypatch
+):
     from services.ai_service import AIService
 
     ai_service = AIService(client=None, history_repository=None)
@@ -333,13 +358,15 @@ def test_successful_audio_upload_remembers_track_for_session_owner(tmp_path, mon
     class MusicService:
         def search_candidates(self, candidates, max_results=5, cancel_event=None):
             song = candidates[0]
-            return [{
-                "title": song["title"],
-                "artist": song["artist"],
-                "url": "https://example.com/context-track",
-                "duration": 60,
-                "source": "Test",
-            }]
+            return [
+                {
+                    "title": song["title"],
+                    "artist": song["artist"],
+                    "url": "https://example.com/context-track",
+                    "duration": 60,
+                    "source": "Test",
+                }
+            ]
 
         def download(self, url, output_path, cancel_event=None):
             Path(f"{output_path}.mp3").write_bytes(b"audio")
@@ -365,7 +392,7 @@ def test_successful_audio_upload_remembers_track_for_session_owner(tmp_path, mon
     callback_data = None
     while time.monotonic() < deadline and callback_data is None:
         for _chat_id, message_text, kwargs in bot.sent:
-            if message_text.startswith("Выбери подходящую песню"):
+            if message_text.startswith("Нашёл варианты аудиозаписи"):
                 markup = kwargs.get("reply_markup")
                 if markup and markup.keyboard:
                     callback_data = markup.keyboard[0][0].callback_data
@@ -376,18 +403,19 @@ def test_successful_audio_upload_remembers_track_for_session_owner(tmp_path, mon
     download_handler = next(
         function
         for options, function in bot.callback_handlers
-        if options.get("func")
-        and options["func"](SimpleNamespace(data=callback_data))
+        if options.get("func") and options["func"](SimpleNamespace(data=callback_data))
     )
-    download_handler(SimpleNamespace(
-        id="remember-audio",
-        data=callback_data,
-        message=SimpleNamespace(
-            chat=SimpleNamespace(id=901),
-            message_id=bot.result_message_id(),
-        ),
-        from_user=SimpleNamespace(id=901),
-    ))
+    download_handler(
+        SimpleNamespace(
+            id="remember-audio",
+            data=callback_data,
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=901),
+                message_id=bot.result_message_id(),
+            ),
+            from_user=SimpleNamespace(id=901),
+        )
+    )
 
     try:
         deadline = time.monotonic() + 2
@@ -406,7 +434,9 @@ def test_successful_audio_upload_remembers_track_for_session_owner(tmp_path, mon
         ai_service.shutdown()
 
 
-def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path, monkeypatch, caplog):
+def test_music_trace_id_is_preserved_across_search_download_and_upload(
+    tmp_path, monkeypatch, caplog
+):
     caplog.set_level("INFO", logger="neurovia.user")
     caplog.set_level("INFO", logger="music.search")
     from core.request_context import (
@@ -429,13 +459,15 @@ def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path,
         def search_candidates(self, candidates, max_results=5, cancel_event=None):
             traces.append(("search", trace_id_var.get()))
             song = candidates[0]
-            return [{
-                "title": song["title"],
-                "artist": song["artist"],
-                "url": "https://example.com/trace-track",
-                "duration": 60,
-                "source": "Test",
-            }]
+            return [
+                {
+                    "title": song["title"],
+                    "artist": song["artist"],
+                    "url": "https://example.com/trace-track",
+                    "duration": 60,
+                    "source": "Test",
+                }
+            ]
 
         def download(self, url, output_path, cancel_event=None):
             traces.append(("download", trace_id_var.get()))
@@ -476,7 +508,7 @@ def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path,
     callback_data = None
     while time.monotonic() < deadline and callback_data is None:
         for _chat_id, message_text, kwargs in bot.sent:
-            if message_text.startswith("Выбери подходящую песню"):
+            if message_text.startswith("Нашёл варианты аудиозаписи"):
                 markup = kwargs.get("reply_markup")
                 if markup and markup.keyboard:
                     callback_data = markup.keyboard[0][0].callback_data
@@ -487,8 +519,7 @@ def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path,
     callback_handler = next(
         function
         for options, function in bot.callback_handlers
-        if options.get("func")
-        and options["func"](SimpleNamespace(data=callback_data))
+        if options.get("func") and options["func"](SimpleNamespace(data=callback_data))
     )
     callback_tokens = (
         trace_id_var.set("callback-trace"),
@@ -497,15 +528,17 @@ def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path,
         session_id_var.set("-"),
     )
     try:
-        callback_handler(SimpleNamespace(
-            id="trace-callback",
-            data=callback_data,
-            message=SimpleNamespace(
-                chat=SimpleNamespace(id=902),
-                message_id=bot.result_message_id(),
-            ),
-            from_user=SimpleNamespace(id=902),
-        ))
+        callback_handler(
+            SimpleNamespace(
+                id="trace-callback",
+                data=callback_data,
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=902),
+                    message_id=bot.result_message_id(),
+                ),
+                from_user=SimpleNamespace(id=902),
+            )
+        )
     finally:
         for variable, token in zip(
             (session_id_var, user_id_var, chat_id_var, trace_id_var),
@@ -516,7 +549,9 @@ def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path,
     try:
         assert upload_started.wait(timeout=2)
         assert {stage for stage, _trace in traces} == {
-            "search", "download", "upload",
+            "search",
+            "download",
+            "upload",
         }
         assert all(trace == "origin-trace" for _stage, trace in traces)
         deadline = time.monotonic() + 2
@@ -535,7 +570,9 @@ def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path,
         cancel_search(shutdown=True, wait_timeout=2)
 
 
-def test_duplicate_download_callbacks_do_not_download_or_send_twice(tmp_path, monkeypatch):
+def test_duplicate_download_callbacks_do_not_download_or_send_twice(
+    tmp_path, monkeypatch
+):
     download_started = threading.Event()
     finish_download = threading.Event()
     download_calls = []
@@ -543,13 +580,15 @@ def test_duplicate_download_callbacks_do_not_download_or_send_twice(tmp_path, mo
     class MusicService:
         def search_candidates(self, candidates, max_results=5, cancel_event=None):
             song = candidates[0]
-            return [{
-                "title": song["title"],
-                "artist": song["artist"],
-                "url": "https://example.com/one-track",
-                "duration": 60,
-                "source": "Test",
-            }]
+            return [
+                {
+                    "title": song["title"],
+                    "artist": song["artist"],
+                    "url": "https://example.com/one-track",
+                    "duration": 60,
+                    "source": "Test",
+                }
+            ]
 
         def download(self, url, output_path, cancel_event=None):
             download_calls.append(url)
@@ -574,7 +613,7 @@ def test_duplicate_download_callbacks_do_not_download_or_send_twice(tmp_path, mo
     callback_data = None
     while time.monotonic() < deadline and callback_data is None:
         for _chat_id, text, kwargs in bot.sent:
-            if text.startswith("Выбери подходящую песню"):
+            if text.startswith("Нашёл варианты аудиозаписи"):
                 callback_data = kwargs["reply_markup"].keyboard[0][0].callback_data
                 break
         time.sleep(0.01)
@@ -583,8 +622,7 @@ def test_duplicate_download_callbacks_do_not_download_or_send_twice(tmp_path, mo
     callback_handler = next(
         function
         for options, function in bot.callback_handlers
-        if options.get("func")
-        and options["func"](SimpleNamespace(data=callback_data))
+        if options.get("func") and options["func"](SimpleNamespace(data=callback_data))
     )
     callback = SimpleNamespace(
         id="duplicate",
@@ -599,13 +637,19 @@ def test_duplicate_download_callbacks_do_not_download_or_send_twice(tmp_path, mo
     try:
         callback_handler(callback)
         assert download_started.wait(timeout=1)
-        assert bot.edited_messages[0][1].get("reply_markup") is None
+        loading_edit = next(
+            kwargs
+            for args, kwargs in bot.edited_messages
+            if args and args[0] == "Готовим выбранный трек..."
+        )
+        assert loading_edit.get("reply_markup") is None
         callback_handler(callback)
         time.sleep(0.05)
         assert len(download_calls) == 1
     finally:
         finish_download.set()
         cancel_search(shutdown=True, wait_timeout=2)
+
 
 def test_anonymous_group_searches_have_independent_sessions_and_queue_owners():
     chat_id = -100123
@@ -619,8 +663,10 @@ def test_anonymous_group_searches_have_independent_sessions_and_queue_owners():
 
     def blocking_search(query, context="", cancel_event=None):
         owner = (
-            "anonymous_one" if "anonymous one" in query
-            else "anonymous_two" if "anonymous two" in query
+            "anonymous_one"
+            if "anonymous one" in query
+            else "anonymous_two"
+            if "anonymous two" in query
             else "known_user"
         )
         cancel_events[owner] = cancel_event
@@ -629,7 +675,9 @@ def test_anonymous_group_searches_have_independent_sessions_and_queue_owners():
         return None
 
     lyrics_service.search.side_effect = blocking_search
-    _bot, (execute_search, _handle_refinement, cancel_search) = make_handlers(lyrics_service)
+    _bot, (execute_search, _handle_refinement, cancel_search) = make_handlers(
+        lyrics_service
+    )
 
     execute_search(chat_id, "строка anonymous one из песни", actor_id=None)
     execute_search(chat_id, "строка anonymous two из песни", actor_id=0)
@@ -674,7 +722,9 @@ def test_group_users_have_independent_music_search_sessions():
     bot, (execute_search, _, cancel_search) = make_handlers(lyrics_service)
     chat_id = -100123
 
-    execute_search(chat_id, "Первая длинная строка про туманный фонарь 111", actor_id=111)
+    execute_search(
+        chat_id, "Первая длинная строка про туманный фонарь 111", actor_id=111
+    )
     execute_search(chat_id, "Вторая длинная строка про летний вокзал 222", actor_id=222)
 
     try:
@@ -694,7 +744,9 @@ def test_group_users_have_independent_music_search_sessions():
         cancel_search(shutdown=True, wait_timeout=1)
 
 
-def test_slow_upload_does_not_block_cancelling_another_users_session(tmp_path, monkeypatch):
+def test_slow_upload_does_not_block_cancelling_another_users_session(
+    tmp_path, monkeypatch
+):
     upload_started = threading.Event()
     finish_upload = threading.Event()
     cancel_finished = threading.Event()
@@ -710,13 +762,15 @@ def test_slow_upload_does_not_block_cancelling_another_users_session(tmp_path, m
     class MusicService:
         def search_candidates(self, candidates, max_results=5, cancel_event=None):
             song = candidates[0]
-            return [{
-                "title": song["title"],
-                "artist": song["artist"],
-                "url": "https://example.com/audio",
-                "duration": 60,
-                "source": "Test",
-            }]
+            return [
+                {
+                    "title": song["title"],
+                    "artist": song["artist"],
+                    "url": "https://example.com/audio",
+                    "duration": 60,
+                    "source": "Test",
+                }
+            ]
 
         def download(self, url, output_path, cancel_event=None):
             Path(f"{output_path}.mp3").write_bytes(b"audio")
@@ -751,7 +805,8 @@ def test_slow_upload_does_not_block_cancelling_another_users_session(tmp_path, m
         result_messages = [
             kwargs["reply_markup"]
             for _chat_id, text, kwargs in bot.sent
-            if text.startswith("Выбери подходящую песню") and kwargs.get("reply_markup")
+            if text.startswith("Нашёл варианты аудиозаписи")
+            and kwargs.get("reply_markup")
         ]
         time.sleep(0.01)
 
@@ -768,8 +823,7 @@ def test_slow_upload_does_not_block_cancelling_another_users_session(tmp_path, m
     download_handler = next(
         function
         for options, function in bot.callback_handlers
-        if options.get("func")
-        and options["func"](SimpleNamespace(data="ytdl_1_0"))
+        if options.get("func") and options["func"](SimpleNamespace(data="ytdl:1:0:0"))
     )
 
     first_callback = SimpleNamespace(
@@ -800,7 +854,10 @@ def test_slow_upload_does_not_block_cancelling_another_users_session(tmp_path, m
         finish_upload.set()
         cancel_search(shutdown=True, wait_timeout=2)
 
-def test_telegram_audio_uploads_are_limited_to_two_concurrent_sessions(tmp_path, monkeypatch):
+
+def test_telegram_audio_uploads_are_limited_to_two_concurrent_sessions(
+    tmp_path, monkeypatch
+):
     import threading
 
     started = [threading.Event() for _ in range(3)]
@@ -830,13 +887,15 @@ def test_telegram_audio_uploads_are_limited_to_two_concurrent_sessions(tmp_path,
     class MusicService:
         def search_candidates(self, candidates, max_results=5, cancel_event=None):
             song = candidates[0]
-            return [{
-                "title": song["title"],
-                "artist": song["artist"],
-                "url": f"https://example.com/{song['title']}",
-                "duration": 60,
-                "source": "Test",
-            }]
+            return [
+                {
+                    "title": song["title"],
+                    "artist": song["artist"],
+                    "url": f"https://example.com/{song['title']}",
+                    "duration": 60,
+                    "source": "Test",
+                }
+            ]
 
         def download(self, url, output_path, cancel_event=None):
             Path(f"{output_path}.mp3").write_bytes(b"audio")
@@ -870,7 +929,8 @@ def test_telegram_audio_uploads_are_limited_to_two_concurrent_sessions(tmp_path,
         result_messages = [
             kwargs["reply_markup"]
             for _chat, message_text, kwargs in bot.sent
-            if message_text.startswith("Выбери подходящую песню") and kwargs.get("reply_markup")
+            if message_text.startswith("Нашёл варианты аудиозаписи")
+            and kwargs.get("reply_markup")
         ]
         if len(result_messages) == 3:
             break
@@ -888,22 +948,23 @@ def test_telegram_audio_uploads_are_limited_to_two_concurrent_sessions(tmp_path,
     download_handler = next(
         function
         for options, function in bot.callback_handlers
-        if options.get("func")
-        and options["func"](SimpleNamespace(data="ytdl_1_0"))
+        if options.get("func") and options["func"](SimpleNamespace(data="ytdl:1:0:0"))
     )
 
     try:
         for owner_id in owners:
             data = callback_data_for(owner_id)
-            download_handler(SimpleNamespace(
-                id=f"upload-{owner_id}",
-                data=data,
-                message=SimpleNamespace(
-                    chat=SimpleNamespace(id=chat_id),
-                    message_id=bot.result_message_id(f"Track {owner_id}"),
-                ),
-                from_user=SimpleNamespace(id=owner_id),
-            ))
+            download_handler(
+                SimpleNamespace(
+                    id=f"upload-{owner_id}",
+                    data=data,
+                    message=SimpleNamespace(
+                        chat=SimpleNamespace(id=chat_id),
+                        message_id=bot.result_message_id(f"Track {owner_id}"),
+                    ),
+                    from_user=SimpleNamespace(id=owner_id),
+                )
+            )
 
         assert started[0].wait(timeout=2)
         assert started[1].wait(timeout=2)
@@ -953,7 +1014,10 @@ def test_candidate_audio_search_receives_owning_session_cancel_event():
     assert received_events[0].is_set()
     cancel_search(shutdown=True, wait_timeout=1)
 
-def test_ambiguous_telegram_upload_timeout_is_not_retried_automatically(tmp_path, monkeypatch, caplog):
+
+def test_ambiguous_telegram_upload_timeout_is_not_retried_automatically(
+    tmp_path, monkeypatch, caplog
+):
     caplog.set_level("INFO", logger="neurovia.user")
     upload_attempted = threading.Event()
     lyrics_service = MagicMock()
@@ -971,14 +1035,16 @@ def test_ambiguous_telegram_upload_timeout_is_not_retried_automatically(tmp_path
 
     class MusicService:
         def search(self, query, cancel_event=None):
-            return [{
-                "title": "Test track",
-                "artist": "Test artist",
-                "url": "https://youtube.com/watch?v=test-track",
-                "duration": 120,
-                "source": "YouTube",
-                "track_id": "test-track",
-            }]
+            return [
+                {
+                    "title": "Test track",
+                    "artist": "Test artist",
+                    "url": "https://youtube.com/watch?v=test-track",
+                    "duration": 120,
+                    "source": "YouTube",
+                    "track_id": "test-track",
+                }
+            ]
 
         def download(self, url, output_path, cancel_event=None):
             Path(f"{output_path}.mp3").write_bytes(b"audio")
@@ -999,7 +1065,7 @@ def test_ambiguous_telegram_upload_timeout_is_not_retried_automatically(tmp_path
     download_data = None
     while time.monotonic() < deadline and download_data is None:
         for _chat_id, message_text, kwargs in bot.sent:
-            if message_text.startswith("Выбери подходящую песню"):
+            if message_text.startswith("Нашёл варианты аудиозаписи"):
                 markup = kwargs.get("reply_markup")
                 if markup and markup.keyboard:
                     download_data = markup.keyboard[0][0].callback_data
@@ -1010,8 +1076,7 @@ def test_ambiguous_telegram_upload_timeout_is_not_retried_automatically(tmp_path
     callback_handler = next(
         function
         for options, function in bot.callback_handlers
-        if options.get("func")
-        and options["func"](SimpleNamespace(data=download_data))
+        if options.get("func") and options["func"](SimpleNamespace(data=download_data))
     )
     callback = SimpleNamespace(
         id="timeout-callback",
@@ -1054,8 +1119,9 @@ def test_ambiguous_telegram_upload_timeout_is_not_retried_automatically(tmp_path
         cancel_search(shutdown=True, wait_timeout=2)
 
 
-
-def test_old_music_result_keyboard_cannot_select_reindexed_track(tmp_path, monkeypatch, caplog):
+def test_old_music_result_keyboard_cannot_select_reindexed_track(
+    tmp_path, monkeypatch, caplog
+):
     download_calls = []
 
     class MusicService:
@@ -1125,7 +1191,8 @@ def test_old_music_result_keyboard_cannot_select_reindexed_track(tmp_path, monke
         while time.monotonic() < deadline and len(bot.result_messages) < 2:
             time.sleep(0.01)
         assert len(bot.result_messages) >= 2
-        assert bot.result_message_id("Remaining track") != old_message_id
+        new_callback_data = bot.result_messages[-1][0].keyboard[0][0].callback_data
+        assert new_callback_data != old_callback_data
 
         callback_handler(old_callback)
         time.sleep(0.05)
@@ -1137,7 +1204,9 @@ def test_old_music_result_keyboard_cannot_select_reindexed_track(tmp_path, monke
         cancel_search(shutdown=True, wait_timeout=2)
 
 
-def test_cancelling_same_user_during_upload_returns_without_waiting(tmp_path, monkeypatch):
+def test_cancelling_same_user_during_upload_returns_without_waiting(
+    tmp_path, monkeypatch
+):
     upload_started = threading.Event()
     finish_upload = threading.Event()
 
@@ -1150,13 +1219,15 @@ def test_cancelling_same_user_during_upload_returns_without_waiting(tmp_path, mo
     class MusicService:
         def search_candidates(self, candidates, max_results=5, cancel_event=None):
             song = candidates[0]
-            return [{
-                "title": song["title"],
-                "artist": song["artist"],
-                "url": "https://example.com/upload-cancel",
-                "duration": 60,
-                "source": "Test",
-            }]
+            return [
+                {
+                    "title": song["title"],
+                    "artist": song["artist"],
+                    "url": "https://example.com/upload-cancel",
+                    "duration": 60,
+                    "source": "Test",
+                }
+            ]
 
         def download(self, url, output_path, cancel_event=None):
             Path(f"{output_path}.mp3").write_bytes(b"audio")
@@ -1186,20 +1257,21 @@ def test_cancelling_same_user_during_upload_returns_without_waiting(tmp_path, mo
     callback_handler = next(
         function
         for options, function in bot.callback_handlers
-        if options.get("func")
-        and options["func"](SimpleNamespace(data=callback_data))
+        if options.get("func") and options["func"](SimpleNamespace(data=callback_data))
     )
 
     try:
-        callback_handler(SimpleNamespace(
-            id="upload-cancel",
-            data=callback_data,
-            message=SimpleNamespace(
-                chat=SimpleNamespace(id=900),
-                message_id=bot.result_message_id(),
-            ),
-            from_user=SimpleNamespace(id=900),
-        ))
+        callback_handler(
+            SimpleNamespace(
+                id="upload-cancel",
+                data=callback_data,
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=900),
+                    message_id=bot.result_message_id(),
+                ),
+                from_user=SimpleNamespace(id=900),
+            )
+        )
         assert upload_started.wait(timeout=2)
 
         started_at = time.monotonic()
@@ -1212,7 +1284,6 @@ def test_cancelling_same_user_during_upload_returns_without_waiting(tmp_path, mo
     finally:
         finish_upload.set()
         cancel_search(shutdown=True, wait_timeout=2)
-
 
 
 def test_audio_no_results_are_recorded_in_user_log(caplog):
@@ -1247,7 +1318,8 @@ def test_audio_no_results_are_recorded_in_user_log(caplog):
                 (
                     (message_id, message_text)
                     for chat_id, message_text, _kwargs in bot.sent
-                    if chat_id == 903 and "Не удалось найти трек" in message_text
+                    if chat_id == 903
+                    and "Не получилось найти подходящую аудиозапись" in message_text
                     for message_id in [len(bot.sent)]
                 ),
                 None,
@@ -1263,7 +1335,8 @@ def test_audio_no_results_are_recorded_in_user_log(caplog):
         assert "text=" in caplog.text
         assert "[MUSIC][AUDIO][ERROR]" not in caplog.text
         no_results_records = [
-            record for record in caplog.records
+            record
+            for record in caplog.records
             if record.name == "music.search"
             and "[MUSIC][SESSION][NO_RESULTS]" in record.message
         ]
@@ -1331,26 +1404,29 @@ def test_music_query_over_500_characters_is_rejected_before_guard_or_provider():
         cancel_search(shutdown=True, wait_timeout=1)
 
 
-
 def test_lyric_fragment_does_not_fall_back_to_unrelated_direct_audio_search():
     lyrics_service = MagicMock()
     lyrics_service.search.return_value = {
-        "candidates": [{
-            "artist": "cuteplugg",
-            "title": "Gи4иk",
-            "_match_score": 1.0,
-        }]
+        "candidates": [
+            {
+                "artist": "cuteplugg",
+                "title": "Gи4иk",
+                "_match_score": 1.0,
+            }
+        ]
     }
     music_service = MagicMock()
     # A missing result value must not turn a lyric fragment into a direct audio query.
     music_service.search_candidates_with_fallback.return_value = None
-    music_service.search.return_value = [{
-        "title": "Mimimamumu мимимамуму",
-        "artist": "1gog",
-        "url": "https://example.com/unrelated-track",
-        "duration": 120,
-        "source": "Test",
-    }]
+    music_service.search.return_value = [
+        {
+            "title": "Mimimamumu мимимамуму",
+            "artist": "1gog",
+            "url": "https://example.com/unrelated-track",
+            "duration": 120,
+            "source": "Test",
+        }
+    ]
     bot, (execute_search, _, cancel_search) = make_handlers(
         lyrics_service,
         music_service,
@@ -1365,7 +1441,7 @@ def test_lyric_fragment_does_not_fall_back_to_unrelated_direct_audio_search():
 
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline and not any(
-            "Не удалось найти трек" in text
+            "Не получилось найти подходящую аудиозапись" in text
             for _chat_id, text, _kwargs in bot.sent
         ):
             time.sleep(0.01)
@@ -1373,11 +1449,11 @@ def test_lyric_fragment_does_not_fall_back_to_unrelated_direct_audio_search():
         music_service.search_candidates_with_fallback.assert_called_once()
         music_service.search.assert_not_called()
         assert any(
-            "Не удалось найти трек" in text
+            "Не получилось найти подходящую аудиозапись" in text
             for _chat_id, text, _kwargs in bot.sent
         )
         assert not any(
-            text.startswith("Выбери подходящую песню")
+            text.startswith("Нашёл варианты аудиозаписи")
             for _chat_id, text, _kwargs in bot.sent
         )
     finally:
@@ -1404,13 +1480,15 @@ def test_selected_lyrics_candidate_uses_verified_candidate_audio_search():
         ]
     }
     music_service = MagicMock()
-    music_service.search_candidates_with_fallback.return_value = [{
-        "artist": "Artist One",
-        "title": "Exact Song",
-        "url": "https://audio.example/exact-song",
-        "duration": 120,
-        "source": "Test",
-    }]
+    music_service.search_candidates_with_fallback.return_value = [
+        {
+            "artist": "Artist One",
+            "title": "Exact Song",
+            "url": "https://audio.example/exact-song",
+            "duration": 120,
+            "source": "Test",
+        }
+    ]
     bot, (execute_search, _, cancel_search) = make_handlers(
         lyrics_service,
         music_service,
@@ -1421,32 +1499,42 @@ def test_selected_lyrics_candidate_uses_verified_candidate_audio_search():
 
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline and not any(
-            "Выбери нужную песню" in text
-            for _chat_id, text, _kwargs in bot.sent
+            "Выбери нужную песню" in text for _chat_id, text, _kwargs in bot.sent
         ):
             time.sleep(0.01)
 
+        song_callback_data = bot.result_messages[-1][0].keyboard[0][0].callback_data
         callback = next(
-            handler for _options, handler in bot.callback_handlers
+            handler
+            for _options, handler in bot.callback_handlers
             if handler.__name__ == "handle_song_candidate"
         )
-        callback(SimpleNamespace(
-            id="callback-1",
-            message=SimpleNamespace(chat=SimpleNamespace(id=902)),
-            from_user=SimpleNamespace(id=902),
-            data="song_1_0",
-        ))
+        callback(
+            SimpleNamespace(
+                id="callback-1",
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=902), message_id=bot.result_message_id()
+                ),
+                from_user=SimpleNamespace(id=902),
+                data=song_callback_data,
+            )
+        )
 
         deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and not music_service.search_candidates_with_fallback.called:
+        while (
+            time.monotonic() < deadline
+            and not music_service.search_candidates_with_fallback.called
+        ):
             time.sleep(0.01)
 
         assert music_service.search_candidates_with_fallback.called
         args, kwargs = music_service.search_candidates_with_fallback.call_args
-        assert args[0] == [{
-            "artist": selected_song["artist"],
-            "title": selected_song["title"],
-        }]
+        assert args[0] == [
+            {
+                "artist": selected_song["artist"],
+                "title": selected_song["title"],
+            }
+        ]
         assert music_service.search.called is False
     finally:
         cancel_search(shutdown=True, wait_timeout=1)
@@ -1455,27 +1543,33 @@ def test_selected_lyrics_candidate_uses_verified_candidate_audio_search():
 def test_single_candidate_search_delegates_original_query_fallback():
     lyrics_service = MagicMock()
     lyrics_service.search.return_value = {
-        "candidates": [{
-            "artist": "Exile, STOPBAN & DILBLIN",
-            "title": "MiMiMaMaMu",
-            "_match_score": 1.0,
-        }]
+        "candidates": [
+            {
+                "artist": "Exile, STOPBAN & DILBLIN",
+                "title": "MiMiMaMaMu",
+                "_match_score": 1.0,
+            }
+        ]
     }
     music_service = MagicMock()
-    music_service.search_candidates_with_fallback.return_value = [{
-        "title": "MiMiMaMaMu",
-        "artist": "Exile, STOPBAN & DILBLIN",
-        "url": "https://example.com/mimimamamu",
-        "duration": 120,
-        "source": "Test",
-    }]
-    music_service.search.return_value = [{
-        "title": "MiMiMaMaMu",
-        "artist": "Exile, STOPBAN & DILBLIN",
-        "url": "https://example.com/mimimamamu",
-        "duration": 120,
-        "source": "Test",
-    }]
+    music_service.search_candidates_with_fallback.return_value = [
+        {
+            "title": "MiMiMaMaMu",
+            "artist": "Exile, STOPBAN & DILBLIN",
+            "url": "https://example.com/mimimamamu",
+            "duration": 120,
+            "source": "Test",
+        }
+    ]
+    music_service.search.return_value = [
+        {
+            "title": "MiMiMaMaMu",
+            "artist": "Exile, STOPBAN & DILBLIN",
+            "url": "https://example.com/mimimamamu",
+            "duration": 120,
+            "source": "Test",
+        }
+    ]
     bot, (execute_search, _, cancel_search) = make_handlers(
         lyrics_service,
         music_service,
@@ -1490,7 +1584,7 @@ def test_single_candidate_search_delegates_original_query_fallback():
 
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline and not any(
-            text.startswith("Выбери подходящую песню")
+            text.startswith("Нашёл варианты аудиозаписи")
             for _chat_id, text, _kwargs in bot.sent
         ):
             time.sleep(0.01)
@@ -1507,7 +1601,7 @@ def test_single_candidate_search_delegates_original_query_fallback():
         # handler intentionally omits it; production signatures are inspected.
         assert "cancel_event" not in kwargs
         assert any(
-            text.startswith("Выбери подходящую песню")
+            text.startswith("Нашёл варианты аудиозаписи")
             for _chat_id, text, _kwargs in bot.sent
         )
     finally:

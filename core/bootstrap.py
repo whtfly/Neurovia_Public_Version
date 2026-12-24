@@ -2,38 +2,37 @@
 
 import html
 import logging
+import requests
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from groq import Groq
 
 import config
 from core.application import Application
+from core.bot_status import BotStatusSync
 from core.bot import create_bot
 from core.lifecycle_client import extract_lifecycle_credentials
-from core.maintenance import PeriodicMaintenanceWorker, get_maintenance_state
+from core.maintenance import PeriodicMaintenanceWorker
 from core.task_supervisor import TaskSupervisor
 from core.request_context import (
     set_update_admission_handler,
     set_update_pre_admission_handler,
 )
-from core.terminal_console import TerminalConsole
-from handlers import (
-    is_allowed_silent_admin_command,
-    is_allowed_silent_callback,
-    register_handlers,
-)
+from handlers import register_handlers
 from handlers.subscription_handlers import SubscriptionHandlers
-from presentation.telegram_delivery import safe_answer_callback_query
-from security import RequestGuard
+from security import AdmissionPipeline, RequestGuard
 from security.moderation_coordinator import ModerationCoordinator
 from services.ai_service import AIService
 from services.daily_report_service import DailyReportService
-from services.pending_activity_report_service import PendingActivityReportService
-from services.groq_usage import set_quota_alert_callback
-from services.lyrics_service import LyricsService
-from services.music_service import MusicService
+from services.groq_usage import (
+    set_quota_alert_callback,
+    set_quota_alert_dispatcher,
+)
+from music.bootstrap.lyrics_service import LyricsService
+from music.bootstrap.runtime import MusicService
 from services.subscription_service import SubscriptionService
 from storage.history_repository import HistoryRepository
 from storage.moderation_repository import ModerationRepository
@@ -42,6 +41,14 @@ from storage.user_repository import UserRepository
 
 
 logger = logging.getLogger(__name__)
+
+
+def _run_music_maintenance(music_service, temp_dir: Path) -> bool:
+    """Maintain the music cache and prune stale media artifacts periodically."""
+    try:
+        return bool(music_service.maintenance_cache())
+    finally:
+        _cleanup_stale_temp_files(temp_dir, max_age_seconds=1800)
 
 
 def _cleanup_stale_temp_files(temp_dir: Path, *, max_age_seconds: float = 3600) -> int:
@@ -151,25 +158,7 @@ def _check_external_programs() -> None:
     if not node_ok:
         logger.warning("Доступность поиска YouTube может быть ограничена.")
     if not ffmpeg_ok or not ffprobe_ok:
-        logger.warning(
-            "Скачивание и конвертация аудио в MP3 могут быть недоступны."
-        )
-
-
-def _admit_update(
-    update,
-    subscription_handlers,
-    moderation_coordinator,
-    request_guard,
-) -> bool:
-    """Applies maintenance precedence before subscription and moderation admission."""
-    if get_maintenance_state()["enabled"]:
-        return True
-    if not subscription_handlers.admit_update(update):
-        return False
-    if getattr(update, "data", None) == "nvsub:check":
-        return True
-    return moderation_coordinator.admit_update(update, request_guard)
+        logger.warning("Скачивание и конвертация аудио в MP3 могут быть недоступны.")
 
 
 def create_application() -> Application:
@@ -185,30 +174,47 @@ def create_application() -> Application:
     bot = create_bot(config.TELEGRAM_TOKEN)
 
     def notify_quota_admins(event: dict) -> None:
+        """Notify administrators when request quota thresholds are reached."""
         if not config.ADMIN_CHAT_ID:
             logger.warning("ADMIN_CHAT_ID не задан: уведомление о квоте не отправлено.")
             return
         model = html.escape(str(event.get("model", "unknown")))
         reason = html.escape(str(event.get("reason", "unknown")))
-        source = "провайдер Groq" if event.get("source") == "provider" else "локальный контроль"
+        source = (
+            "провайдер Groq"
+            if event.get("source") == "provider"
+            else "локальный контроль"
+        )
         retry_after = event.get("retry_after")
         if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool):
             recovery = f"Ориентировочное восстановление: через {max(1, int(retry_after + 0.999999))} сек."
         else:
             recovery = "Время восстановления неизвестно."
         period = "дневной лимит" if event.get("daily") else "временный лимит"
-        bot.send_message(
-            config.ADMIN_CHAT_ID,
-            (
-                "<b>Исчерпана квота Groq</b>\n"
-                f"Модель: <code>{model}</code>\n"
-                f"Ограничение: <code>{reason}</code> ({period})\n"
-                f"Источник: {source}\n"
-                f"{recovery}"
-            ),
-            parse_mode="HTML",
-        )
-
+        try:
+            response = requests.post(
+                f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/sendMessage",
+                json={
+                    "chat_id": config.ADMIN_CHAT_ID,
+                    "text": (
+                        "<b>Исчерпана квота Groq</b>\n"
+                        f"Модель: <code>{model}</code>\n"
+                        f"Ограничение: <code>{reason}</code> ({period})\n"
+                        f"Источник: {source}\n"
+                        f"{recovery}"
+                    ),
+                    "parse_mode": "HTML",
+                },
+                timeout=(2.0, 4.0),
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except requests.RequestException as exc:
+            raise RuntimeError(
+                f"Telegram quota notification failed: {type(exc).__name__}"
+            ) from None
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            raise RuntimeError("Telegram rejected the Groq quota notification")
 
     groq_client = Groq(
         api_key=config.GROQ_API_KEY,
@@ -219,15 +225,20 @@ def create_application() -> Application:
     music_service = None
     ai_service = None
     task_supervisor = TaskSupervisor()
+    quota_alert_supervisor = TaskSupervisor()
+    quota_alert_executor = ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="groq-quota-alert",
+    )
     try:
         user_repository = UserRepository()
         history_repository = HistoryRepository()
 
         music_service = MusicService(task_supervisor=task_supervisor)
         music_cache_maintenance_worker = PeriodicMaintenanceWorker(
-            music_service.maintenance_cache,
+            lambda: _run_music_maintenance(music_service, config.TEMP_DIR),
             interval_seconds=15 * 60,
-            name="neurovia-music-cache-maintenance",
+            name="neurovia-music-maintenance",
         )
         lyrics_service = LyricsService(
             client=groq_client,
@@ -241,58 +252,17 @@ def create_application() -> Application:
 
         moderation_repository = ModerationRepository()
         moderation_coordinator = ModerationCoordinator(bot, moderation_repository)
-        subscription_service = SubscriptionService(bot.get_chat_member)
+        subscription_service = SubscriptionService(
+            lambda channel_id, user_id: bot.get_chat_member(
+                channel_id,
+                user_id,
+            ),
+            check_timeout=3.0,
+        )
         subscription_handlers = SubscriptionHandlers(bot, subscription_service)
 
-        def filter_before_admission(update) -> bool:
-            """Отсекает Silent Chat до подписки, модерации и учёта запросов."""
-            if get_maintenance_state()["enabled"]:
-                return True
-
-            callback = update if hasattr(update, "data") else getattr(
-                update, "callback_query", None
-            )
-            if callback is not None:
-                callback_message = getattr(callback, "message", None)
-                chat_id = getattr(
-                    getattr(callback_message, "chat", None), "id", None
-                )
-                if chat_id in config.SILENT_CHAT_IDS:
-                    if is_allowed_silent_callback(callback):
-                        return True
-                    safe_answer_callback_query(
-                        bot,
-                        callback.id,
-                        "Действие недоступно в этом чате.",
-                    )
-                    return False
-                return True
-
-            message = update if hasattr(update, "chat") else getattr(
-                update, "message", None
-            )
-            if message is not None:
-                chat_id = getattr(getattr(message, "chat", None), "id", None)
-                if chat_id in config.SILENT_CHAT_IDS:
-                    if is_allowed_silent_admin_command(message):
-                        logger.debug(
-                            "silent_chat.admin_command_allowed | chat=%s user=%s command=%s",
-                            chat_id,
-                            getattr(getattr(message, "from_user", None), "id", None),
-                            (getattr(message, "text", "") or "").split(maxsplit=1)[0][:64],
-                        )
-                        return True
-                    logger.debug(
-                        "silent_chat.message_ignored | chat=%s user=%s",
-                        chat_id,
-                        getattr(getattr(message, "from_user", None), "id", None),
-                    )
-                    return False
-            return True
-
-        set_update_pre_admission_handler(filter_before_admission)
-
         def audit_request_rejection(actor_id, decision, content_length) -> bool:
+            """Write a structured audit event for a rejected request."""
             return moderation_coordinator.handle_rejection(
                 actor_id,
                 decision,
@@ -327,17 +297,15 @@ def create_application() -> Application:
             on_rejection=audit_request_rejection,
             on_limit_warning=moderation_coordinator.handle_limit_warning,
         )
-        def admit_update(update) -> bool:
-            return _admit_update(
-                update,
-                subscription_handlers,
-                moderation_coordinator,
-                request_guard,
-            )
 
-        set_update_admission_handler(admit_update)
-
-        terminal_console = TerminalConsole()
+        admission_pipeline = AdmissionPipeline(
+            bot=bot,
+            subscription_handlers=subscription_handlers,
+            moderation_coordinator=moderation_coordinator,
+            request_guard=request_guard,
+        )
+        set_update_pre_admission_handler(admission_pipeline.pre_admit)
+        set_update_admission_handler(admission_pipeline.admit)
 
         cancel_music_search = register_handlers(
             bot=bot,
@@ -348,19 +316,13 @@ def create_application() -> Application:
             user_repository=user_repository,
             request_guard=request_guard,
             moderation_repository=moderation_repository,
-            terminal_console=terminal_console,
             subscription_handlers=subscription_handlers,
+            admission_pipeline=admission_pipeline,
         )
         # Register after the shared gate so nvsub:check cannot resume access during maintenance.
         subscription_handlers.register_handlers()
 
         daily_report_service = DailyReportService(
-            bot=bot,
-            database_path=config.DATABASE_PATH,
-            admin_chat_id=config.ADMIN_CHAT_ID,
-        )
-
-        pending_activity_report_service = PendingActivityReportService(
             bot=bot,
             database_path=config.DATABASE_PATH,
             admin_chat_id=config.ADMIN_CHAT_ID,
@@ -372,39 +334,63 @@ def create_application() -> Application:
             music_service=music_service,
             cancel_music_search=cancel_music_search,
             lifecycle_credentials=lifecycle_credentials,
-            terminal_console=terminal_console,
             ai_service=ai_service,
             sqlite_maintenance=run_default_sqlite_maintenance,
-            is_user_blocked=moderation_repository.is_user_blocked,
-            user_repository=user_repository,
             daily_report_service=daily_report_service,
-            pending_activity_report_service=pending_activity_report_service,
             maintenance_worker=music_cache_maintenance_worker,
             task_supervisor=task_supervisor,
+            quota_alert_supervisor=quota_alert_supervisor,
+            quota_alert_executor=quota_alert_executor,
+            on_quota_alert_shutdown=lambda: (
+                set_quota_alert_callback(None),
+                set_quota_alert_dispatcher(None),
+            ),
+            bot_status_sync=BotStatusSync(
+                config.TELEGRAM_TOKEN,
+                config.BOT_STATUS_SETTINGS,
+            ),
         )
 
+        set_quota_alert_dispatcher(
+            lambda function: quota_alert_supervisor.submit(
+                quota_alert_executor,
+                function,
+            )
+        )
         set_quota_alert_callback(notify_quota_admins)
 
         logger.info("Все компоненты Neurovia успешно созданы.")
         return application
 
     except Exception:
+        set_quota_alert_callback(None)
+        set_quota_alert_dispatcher(None)
+        quota_alert_supervisor.begin_shutdown(2.0)
+        quota_alert_workers_stopped = quota_alert_supervisor.wait_for_shutdown()
+        if not quota_alert_workers_stopped:
+            logger.warning(
+                "Quota alert worker did not stop within the startup-failure shutdown budget."
+            )
+        quota_alert_executor.shutdown(
+            wait=False,
+            cancel_futures=True,
+        )
         dependencies_stopped = True
 
         if ai_service is not None:
             try:
                 ai_result = ai_service.shutdown()
-                dependencies_stopped = ai_result is not False
+                dependencies_stopped = dependencies_stopped and ai_result is not False
             except Exception:
                 dependencies_stopped = False
-                logger.exception(
-                    "Не удалось завершить AIService после ошибки запуска."
-                )
+                logger.exception("Не удалось завершить AIService после ошибки запуска.")
 
         if dependencies_stopped and music_service is not None:
             try:
                 music_result = music_service.shutdown()
-                dependencies_stopped = music_result is not False
+                dependencies_stopped = (
+                    dependencies_stopped and music_result is not False
+                )
             except Exception:
                 dependencies_stopped = False
                 logger.exception(
@@ -419,9 +405,7 @@ def create_application() -> Application:
                     dependencies_stopped = close_result is not False
                 except Exception:
                     dependencies_stopped = False
-                    logger.exception(
-                        "Не удалось закрыть Groq после ошибки запуска."
-                    )
+                    logger.exception("Не удалось закрыть Groq после ошибки запуска.")
 
         if dependencies_stopped:
             try:

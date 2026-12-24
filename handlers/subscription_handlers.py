@@ -74,16 +74,11 @@ class SubscriptionHandlers:
         """Резервирует одно уведомление на пользователя и чат в пределах cooldown."""
         now = time.monotonic()
         with self._completion_lock:
-            self._prune_ordered_times(
-                self._prompt_times, now, _PROMPT_COOLDOWN_SECONDS
-            )
+            self._prune_ordered_times(self._prompt_times, now, _PROMPT_COOLDOWN_SECONDS)
             previous = self._prompt_times.get(key)
             if previous is not None and now - previous < _PROMPT_COOLDOWN_SECONDS:
                 return None
-            while (
-                self._prompt_send_times
-                and now - self._prompt_send_times[0] >= 1.0
-            ):
+            while self._prompt_send_times and now - self._prompt_send_times[0] >= 1.0:
                 self._prompt_send_times.popleft()
             if len(self._prompt_send_times) >= _GLOBAL_PROMPTS_PER_SECOND:
                 return None
@@ -108,7 +103,10 @@ class SubscriptionHandlers:
                 self._callback_check_times, now, _CALLBACK_CHECK_COOLDOWN_SECONDS
             )
             previous = self._callback_check_times.get(user_id)
-            if previous is not None and now - previous < _CALLBACK_CHECK_COOLDOWN_SECONDS:
+            if (
+                previous is not None
+                and now - previous < _CALLBACK_CHECK_COOLDOWN_SECONDS
+            ):
                 return False
             self._callback_check_times[user_id] = now
             self._callback_check_times.move_to_end(user_id)
@@ -319,12 +317,12 @@ class SubscriptionHandlers:
             safe_answer_callback_query(
                 self.bot,
                 call.id,
-                "Проверяю подписку…" if not is_admin else "Доступ администратора подтверждён.",
+                "Проверяю подписку…"
+                if not is_admin
+                else "Доступ администратора подтверждён.",
             )
             result = (
-                "subscribed"
-                if is_admin
-                else self.service.check(user_id, force=True)
+                "subscribed" if is_admin else self.service.check(user_id, force=True)
             )
 
             if result == "subscribed":

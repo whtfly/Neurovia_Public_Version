@@ -58,9 +58,13 @@ class HistoryCompactor:
 
         try:
             summary = get_summary(scope_type, scope_id)
-            memories = get_memories(scope_type, scope_id, limit=self.MAX_CONTEXT_MEMORIES)
+            memories = get_memories(
+                scope_type, scope_id, limit=self.MAX_CONTEXT_MEMORIES
+            )
         except Exception:
-            logger.warning("Long-term context read failed | scope=%s", scope_type, exc_info=True)
+            logger.warning(
+                "Long-term context read failed | scope=%s", scope_type, exc_info=True
+            )
             return {}
 
         return {
@@ -73,7 +77,9 @@ class HistoryCompactor:
                 {
                     "key": str(item.get("memory_key", ""))[:120],
                     "category": str(item.get("category", "general"))[:64],
-                    "content": str(item.get("content", ""))[: self.MAX_MEMORY_CONTENT_CHARS],
+                    "content": str(item.get("content", ""))[
+                        : self.MAX_MEMORY_CONTENT_CHARS
+                    ],
                     "importance": item.get("importance", 3),
                 }
                 for item in memories
@@ -174,12 +180,16 @@ class HistoryCompactor:
                     previous_text = str(previous_summary.get("content", "")).strip()
                     if previous_text:
                         previous_context_parts.append(
-                            "PREVIOUS SUMMARY (same privacy scope):\n" + previous_text[:3000]
+                            "PREVIOUS SUMMARY (same privacy scope):\n"
+                            + previous_text[:3000]
                         )
             if callable(get_memories):
                 previous_memories = get_memories(scope_type, scope_id, limit=8)
                 for memory in previous_memories:
-                    if isinstance(memory, dict) and str(memory.get("content", "")).strip():
+                    if (
+                        isinstance(memory, dict)
+                        and str(memory.get("content", "")).strip()
+                    ):
                         previous_context_parts.append(
                             "- " + str(memory.get("content", "")).strip()[:300]
                         )
@@ -251,12 +261,20 @@ class HistoryCompactor:
             )
             result = self._parse_result(response.choices[0].message.content)
             if result is None:
-                logger.warning("History compaction returned invalid JSON | scope=%s", scope_type)
+                logger.warning(
+                    "History compaction returned invalid JSON | scope=%s", scope_type
+                )
                 return False
 
             summary = result.get("summary")
-            if not isinstance(summary, str) or not summary.strip() or len(summary) > 12000:
-                logger.warning("History compaction returned invalid summary | scope=%s", scope_type)
+            if (
+                not isinstance(summary, str)
+                or not summary.strip()
+                or len(summary) > 12000
+            ):
+                logger.warning(
+                    "History compaction returned invalid summary | scope=%s", scope_type
+                )
                 return False
 
             memories = []
@@ -270,19 +288,24 @@ class HistoryCompactor:
                     memory_content = item.get("content")
                     importance = item.get("importance", 3)
                     if (
-                        isinstance(key, str) and 0 < len(key.strip()) <= 120
-                        and isinstance(category, str) and 0 < len(category.strip()) <= 64
+                        isinstance(key, str)
+                        and 0 < len(key.strip()) <= 120
+                        and isinstance(category, str)
+                        and 0 < len(category.strip()) <= 64
                         and isinstance(memory_content, str)
                         and 0 < len(memory_content.strip()) <= 4000
-                        and isinstance(importance, int) and not isinstance(importance, bool)
+                        and isinstance(importance, int)
+                        and not isinstance(importance, bool)
                         and 1 <= importance <= 5
                     ):
-                        memories.append({
-                            "key": key.strip(),
-                            "category": category.strip(),
-                            "content": memory_content.strip(),
-                            "importance": importance,
-                        })
+                        memories.append(
+                            {
+                                "key": key.strip(),
+                                "category": category.strip(),
+                                "content": memory_content.strip(),
+                                "importance": importance,
+                            }
+                        )
 
             checkpoint = batch[-1].get("id")
             if not isinstance(checkpoint, int) or isinstance(checkpoint, bool):
@@ -304,7 +327,10 @@ class HistoryCompactor:
             if committed:
                 logger.info(
                     "History compaction committed | scope=%s messages=%s memories=%s checkpoint=%s",
-                    scope_type, len(batch), len(memories), checkpoint,
+                    scope_type,
+                    len(batch),
+                    len(memories),
+                    checkpoint,
                 )
             return bool(committed)
         except Exception:

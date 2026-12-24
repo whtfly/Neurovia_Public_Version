@@ -1,4 +1,5 @@
 """Общие функции форматирования диагностических данных Neurovia и Control Manager."""
+
 from __future__ import annotations
 
 import html
@@ -31,9 +32,13 @@ def format_reset_duration(value, observed_at=None, *, now=None) -> str | None:
     if not raw:
         return None
     matches = re.findall(r"(\d+(?:\.\d+)?)(h|m|s)", raw)
-    if not matches or "".join(number + unit for number, unit in matches) != raw.replace(" ", ""):
+    if not matches or "".join(number + unit for number, unit in matches) != raw.replace(
+        " ", ""
+    ):
         return html.escape(raw[:40])
-    total = sum(float(number) * {"h": 3600, "m": 60, "s": 1}[unit] for number, unit in matches)
+    total = sum(
+        float(number) * {"h": 3600, "m": 60, "s": 1}[unit] for number, unit in matches
+    )
     if not math.isfinite(total) or total < 0:
         return None
 
@@ -79,12 +84,18 @@ def _count(value) -> str | None:
     return f"{number:,}".replace(",", " ") if number is not None else None
 
 
-def build_ai_diagnostics_lines(snapshot: dict | None, *, now: datetime | None = None) -> list[str]:
+def build_ai_diagnostics_lines(
+    snapshot: dict | None, *, now: datetime | None = None
+) -> list[str]:
     """Формирует строки с дневным использованием, лимитами, временем сброса и последней ошибкой LLM."""
     data = snapshot if isinstance(snapshot, dict) else {}
     today = data.get("today", {}) if isinstance(data.get("today"), dict) else {}
-    quota = data.get("rate_limits", {}) if isinstance(data.get("rate_limits"), dict) else {}
-    latency = data.get("llm_latency", {}) if isinstance(data.get("llm_latency"), dict) else {}
+    quota = (
+        data.get("rate_limits", {}) if isinstance(data.get("rate_limits"), dict) else {}
+    )
+    latency = (
+        data.get("llm_latency", {}) if isinstance(data.get("llm_latency"), dict) else {}
+    )
     observed_at = quota.get("observed_at")
 
     tokens_today = _count(today.get("tokens", 0)) or "0"
@@ -97,8 +108,11 @@ def build_ai_diagnostics_lines(snapshot: dict | None, *, now: datetime | None = 
     usage_types = data.get("usage_types_today", {})
     if isinstance(usage_types, dict) and usage_types:
         labels = {
-            "text": "текст", "voice": "голос", "photo": "фото",
-            "sticker": "стикеры", "unknown": "прочее",
+            "text": "текст",
+            "voice": "голос",
+            "photo": "фото",
+            "sticker": "стикеры",
+            "unknown": "прочее",
         }
         breakdown = [
             f"{html.escape(labels.get(str(kind), str(kind)))}: "
@@ -112,9 +126,11 @@ def build_ai_diagnostics_lines(snapshot: dict | None, *, now: datetime | None = 
     last_response_duration = latency.get("last_response_latency_ms")
     if last_response_at:
         try:
-            response_time = datetime.fromisoformat(
-                str(last_response_at).replace("Z", "+00:00")
-            ).astimezone(BOT_TZ).strftime("%H:%M:%S")
+            response_time = (
+                datetime.fromisoformat(str(last_response_at).replace("Z", "+00:00"))
+                .astimezone(BOT_TZ)
+                .strftime("%H:%M:%S")
+            )
             duration = (
                 f"{float(last_response_duration):.0f} мс"
                 if isinstance(last_response_duration, (int, float))
@@ -131,8 +147,18 @@ def build_ai_diagnostics_lines(snapshot: dict | None, *, now: datetime | None = 
             pass
 
     quota_pairs = (
-        ("x-ratelimit-remaining-requests", "x-ratelimit-limit-requests", "Запросы (RPD)", "x-ratelimit-reset-requests"),
-        ("x-ratelimit-remaining-tokens", "x-ratelimit-limit-tokens", "Токены (TPM)", "x-ratelimit-reset-tokens"),
+        (
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-limit-requests",
+            "Запросы (RPD)",
+            "x-ratelimit-reset-requests",
+        ),
+        (
+            "x-ratelimit-remaining-tokens",
+            "x-ratelimit-limit-tokens",
+            "Токены (TPM)",
+            "x-ratelimit-reset-tokens",
+        ),
     )
     for remaining_key, limit_key, label, reset_key in quota_pairs:
         remaining = _count_value(quota.get(remaining_key))
@@ -163,7 +189,9 @@ def build_ai_diagnostics_lines(snapshot: dict | None, *, now: datetime | None = 
             lines.append(usage_line)
 
     if not quota:
-        lines.append("Лимиты: появятся после первого ответа API с rate-limit заголовками.")
+        lines.append(
+            "Лимиты: появятся после первого ответа API с rate-limit заголовками."
+        )
 
     last_error = latency.get("last_error")
     if isinstance(last_error, dict):
@@ -181,7 +209,9 @@ def build_ai_diagnostics_lines(snapshot: dict | None, *, now: datetime | None = 
     return lines
 
 
-def render_diagnostic_report(title: str, sections: list[tuple[str, list[str]]], footer: str | None = None) -> str:
+def render_diagnostic_report(
+    title: str, sections: list[tuple[str, list[str]]], footer: str | None = None
+) -> str:
     """Формирует компактный HTML-отчёт Telegram с единообразными блоками разделов."""
     lines = [f"<b>{html.escape(title)}</b>"]
     for section_title, content in sections:

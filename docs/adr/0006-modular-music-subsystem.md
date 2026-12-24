@@ -48,3 +48,15 @@ increments after regression tests pass.
 
 Unit tests cover provider timeout isolation, partial success, empty results,
 provider exceptions, monotonic deadline capping, and import boundaries.
+
+
+## Current implementation status
+
+As of 2026-12-21, the audio search/candidate pipeline, Telegram search and
+download workflows, session/worker lifecycle, and popular-artist lookup have
+been extracted under the dedicated `music/` package. Historical
+`services/` and `handlers/` entry points remain only where required for
+compatibility. Lyrics orchestration is still transitional. The current module
+map and remaining constraints are maintained in
+[`MUSIC_ARCHITECTURE.md`](../MUSIC_ARCHITECTURE.md); this status note does not
+change the original decision or its historical context.

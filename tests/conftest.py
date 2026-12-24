@@ -32,3 +32,25 @@ def isolate_runtime_paths(monkeypatch, tmp_path_factory):
     finally:
         with runtime_metrics._instance_lock:
             runtime_metrics._instance = None
+
+
+SMOKE_TEST_MODULES = frozenset(
+    {
+        "tests/music/application/test_audio_discovery.py",
+        "tests/music/domain/test_provider_outcome.py",
+        "tests/music/presentation/test_music_audio_search.py",
+        "tests/music/presentation/test_music_session_manager.py",
+        "tests/music/presentation/test_music_download_workflow.py",
+        "tests/music/test_legacy_module_aliases.py",
+        "tests/music/test_music_architecture_boundaries.py",
+        "tests/architecture/test_architecture_boundaries.py",
+    }
+)
+
+
+def pytest_collection_modifyitems(items):
+    """Mark a small critical-path subset for fast local regression checks."""
+    for item in items:
+        module_path = item.nodeid.split("::", maxsplit=1)[0]
+        if module_path in SMOKE_TEST_MODULES:
+            item.add_marker(pytest.mark.smoke)

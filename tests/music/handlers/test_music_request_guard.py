@@ -3,8 +3,17 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from handlers.music_handlers import register_music_handlers
+from music.presentation.telegram.music_handlers import register_music_handlers as _register_music_handlers
+from music.infrastructure.task_queue import MusicTaskQueue
 from security.request_guard import RequestGuard
+
+
+def register_music_handlers(*args, **kwargs):
+    kwargs.setdefault(
+        "task_queue_factory",
+        lambda: MusicTaskQueue(max_workers=4, max_pending=100),
+    )
+    return _register_music_handlers(*args, **kwargs)
 
 
 class FakeBot:
@@ -67,13 +76,14 @@ class MusicRequestGuardTests(unittest.TestCase):
         # A second request is rate-checked but waits in the bounded music
         # queue while the user's first worker still owns the active slot.
         execute_search(900, "second song clue", actor_id=12345)
-        self.assertFalse(any("слишком много запросов" in text.lower() for _, text in bot.sent))
+        self.assertFalse(
+            any("слишком много запросов" in text.lower() for _, text in bot.sent)
+        )
         self.assertEqual(len(calls), 1)
 
         allow_worker_finish.set()
         self.assertTrue(second_started.wait(timeout=2))
         cancel_search(shutdown=True, wait_timeout=2)
-
 
     def test_cancelled_music_worker_does_not_occupy_general_concurrency_slot(self):
         bot = FakeBot()
@@ -119,7 +129,6 @@ class MusicRequestGuardTests(unittest.TestCase):
         available_after_finish = guard.try_acquire(12345, count_request=False)
         self.assertTrue(available_after_finish.allowed)
         guard.release(12345)
-
 
     def test_transferred_ai_request_reservation_is_released_before_music_worker(self):
         bot = FakeBot()
@@ -201,8 +210,7 @@ class MusicRequestGuardTests(unittest.TestCase):
         )
         guard.release.assert_not_called()
         self.assertEqual(len(bot.sent), 1)
-        self.assertIn("слишком много запросов", bot.sent[0][1].lower())
-
+        self.assertIn("музыкальных действий", bot.sent[0][1].lower())
 
     def test_transferred_anonymous_reservation_is_released_before_music_worker(self):
         bot = FakeBot()
@@ -253,6 +261,7 @@ class MusicRequestGuardTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
 def test_anonymous_sessions_in_different_chats_do_not_share_queue_owner():
     bot = FakeBot()
     first_started = threading.Event()
@@ -292,4 +301,3 @@ def test_anonymous_sessions_in_different_chats_do_not_share_queue_owner():
     finally:
         release_first.set()
         cancel_search(shutdown=True, wait_timeout=2)
-

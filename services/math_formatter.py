@@ -6,15 +6,40 @@ import re
 
 
 _SYMBOLS = {
-    "cdot": "×", "times": "×", "div": "÷", "pm": "±",
-    "neq": "≠", "ne": "≠", "le": "≤", "leq": "≤",
-    "ge": "≥", "geq": "≥", "approx": "≈", "equiv": "≡",
-    "rightarrow": "→", "to": "→", "Rightarrow": "⇒",
-    "infty": "∞", "pi": "π", "Delta": "Δ", "alpha": "α",
-    "beta": "β", "gamma": "γ", "theta": "θ", "lambda": "λ",
-    "mu": "μ", "sigma": "σ", "omega": "ω", "sum": "∑",
-    "prod": "∏", "in": "∈", "notin": "∉", "forall": "∀",
-    "exists": "∃", "degree": "°", "angle": "∠",
+    "cdot": "×",
+    "times": "×",
+    "div": "÷",
+    "pm": "±",
+    "neq": "≠",
+    "ne": "≠",
+    "le": "≤",
+    "leq": "≤",
+    "ge": "≥",
+    "geq": "≥",
+    "approx": "≈",
+    "equiv": "≡",
+    "rightarrow": "→",
+    "to": "→",
+    "Rightarrow": "⇒",
+    "infty": "∞",
+    "pi": "π",
+    "Delta": "Δ",
+    "alpha": "α",
+    "beta": "β",
+    "gamma": "γ",
+    "theta": "θ",
+    "lambda": "λ",
+    "mu": "μ",
+    "sigma": "σ",
+    "omega": "ω",
+    "sum": "∑",
+    "prod": "∏",
+    "in": "∈",
+    "notin": "∉",
+    "forall": "∀",
+    "exists": "∃",
+    "degree": "°",
+    "angle": "∠",
 }
 
 _SUPERSCRIPT = str.maketrans(
@@ -83,7 +108,9 @@ def _format_script(
     fallback: str,
 ) -> str:
     value = _format_latex(value).strip()
-    if value and all(char == "," or char.isspace() or ord(char) in translation for char in value):
+    if value and all(
+        char == "," or char.isspace() or ord(char) in translation for char in value
+    ):
         return "".join(
             char.translate(translation) if ord(char) in translation else char
             for char in value
@@ -111,9 +138,8 @@ def _strip_math_dollar_delimiters(text: str) -> str:
         words = re.findall(r"[A-Za-zА-Яа-яЁё]+", expression)
         if len(words) > 1:
             return False
-        return (
-            bool(re.search(r"[\\^_=+*/<>≤≥]", expression))
-            or bool(re.fullmatch(r"[A-Za-zА-Яа-яЁё][\w^_{}]*", expression))
+        return bool(re.search(r"[\\^_=+*/<>≤≥]", expression)) or bool(
+            re.fullmatch(r"[A-Za-zА-Яа-яЁё][\w^_{}]*", expression)
         )
 
     result: list[str] = []
@@ -130,7 +156,7 @@ def _strip_math_dollar_delimiters(text: str) -> str:
             closing = text.find("$", search_from)
             if closing < 0:
                 break
-            expression = text[opening + 1:closing]
+            expression = text[opening + 1 : closing]
             if is_math_expression(expression):
                 result.append(expression)
                 cursor = closing + 1
@@ -144,19 +170,36 @@ def _strip_math_dollar_delimiters(text: str) -> str:
 
     return "".join(result)
 
+
 def _format_latex(text: str) -> str:
     """Translate common LaTeX commands without changing the calculation."""
     text = _strip_math_dollar_delimiters(text)
     result: list[str] = []
     index = 0
     grouped_commands = {
-        "text", "mathrm", "mathbf", "mathit", "operatorname",
-        "overline", "underline", "boxed", "boldsymbol", "mathsf",
-        "mathtt", "textrm",
+        "text",
+        "mathrm",
+        "mathbf",
+        "mathit",
+        "operatorname",
+        "overline",
+        "underline",
+        "boxed",
+        "boldsymbol",
+        "mathsf",
+        "mathtt",
+        "textrm",
     }
     spacing_commands = {
-        "displaystyle", "textstyle", "scriptstyle", "quad", "qquad",
-        "enspace", "thinspace", "limits", "nonumber",
+        "displaystyle",
+        "textstyle",
+        "scriptstyle",
+        "quad",
+        "qquad",
+        "enspace",
+        "thinspace",
+        "limits",
+        "nonumber",
     }
 
     while index < len(text):
@@ -220,8 +263,14 @@ def _format_latex(text: str) -> str:
             command = text[command_start:cursor]
 
             if command in {
-                "left", "right", "big", "Big", "bigl", "bigr",
-                "Bigl", "Bigr",
+                "left",
+                "right",
+                "big",
+                "Big",
+                "bigl",
+                "bigr",
+                "Bigl",
+                "Bigr",
             }:
                 index = cursor
                 continue
@@ -256,18 +305,14 @@ def _format_latex(text: str) -> str:
             if command == "sqrt":
                 root_index = ""
                 if group_start < len(text) and text[group_start] == "[":
-                    optional = _read_optional_group(
-                        text, group_start, "[", "]"
-                    )
+                    optional = _read_optional_group(text, group_start, "[", "]")
                     if optional is not None:
                         root_index, group_start = optional
                 root_group = _read_group(text, group_start)
                 if root_group is not None:
                     value = _format_latex(root_group[0]).strip()
                     root_value = (
-                        value
-                        if re.fullmatch(r"[\w₀-₉⁰-⁹]+", value)
-                        else f"({value})"
+                        value if re.fullmatch(r"[\w₀-₉⁰-⁹]+", value) else f"({value})"
                     )
                     if root_index == "3":
                         result.append(f"∛{root_value}")
@@ -325,7 +370,7 @@ def _split_chained_equalities(text: str) -> str:
         bullet_match = re.match(r"((?:[-*•]\s+)|(?:\d+[.)]\s+))", body)
         if bullet_match:
             bullet = bullet_match.group(1)
-            body = body[bullet_match.end():]
+            body = body[bullet_match.end() :]
 
         positions: list[int] = []
         depth = 0
@@ -340,12 +385,9 @@ def _split_chained_equalities(text: str) -> str:
                 if previous not in "<>=!" and following != "=":
                     positions.append(index)
 
-        if (
-            len(positions) < 2
-            or re.search(
-                r"(?:,|;)\s*[A-Za-zА-Яа-яЁёΔα-ωΑ-Ω][\w₀-₉⁰-⁹]*\s*=",
-                body,
-            )
+        if len(positions) < 2 or re.search(
+            r"(?:,|;)\s*[A-Za-zА-Яа-яЁёΔα-ωΑ-Ω][\w₀-₉⁰-⁹]*\s*=",
+            body,
         ):
             output.append(line)
             continue

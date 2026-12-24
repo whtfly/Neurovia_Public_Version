@@ -1,4 +1,4 @@
-from services.music_ranking import (
+from music.application.music_ranking import (
     assess_music_candidate,
     classify_music_version,
     evaluate_candidate_identity,
@@ -144,15 +144,16 @@ def test_classifies_common_alternative_versions():
     assert classify_music_version("Song parody") == "parody"
 
 
-
 def test_version_markers_match_whole_words_not_artist_substrings():
-    from services.music_ranking import classify_music_version
+    from music.application.music_ranking import classify_music_version
 
     assert classify_music_version("Olive Tree — Artist") == "original_or_unspecified"
     assert classify_music_version("Discover — Artist") == "original_or_unspecified"
     assert classify_music_version("Artist — Live Version") == "live"
     assert classify_music_version("Artist — Song Live") == "live"
-    assert classify_music_version("Live and Let Die — Artist") == "original_or_unspecified"
+    assert (
+        classify_music_version("Live and Let Die — Artist") == "original_or_unspecified"
+    )
 
 
 def test_artist_words_cannot_make_an_unrelated_title_match():
@@ -181,10 +182,8 @@ def test_query_artist_tokens_are_removed_before_title_matching_without_expected_
     assert assessed["title_match_score"] >= 0.84
 
 
-
-
 def test_similarity_transliterates_cyrillic_without_short_token_collisions():
-    from services.music_ranking import _similarity
+    from music.application.music_ranking import _similarity
 
     assert _similarity("Кино", "Kino") >= 0.9
     assert _similarity("ми", "mi") < 0.9
@@ -196,11 +195,22 @@ def test_russian_speed_version_markers_are_classified():
 
 
 def test_russian_speed_and_slowed_markers_cover_grammatical_forms():
-    for marker in ("ускоренная", "ускоренный", "ускоренное", "ускоренные", "ускоренную"):
+    for marker in (
+        "ускоренная",
+        "ускоренный",
+        "ускоренное",
+        "ускоренные",
+        "ускоренную",
+    ):
         assert classify_music_version(f"Песня {marker}") == "speed_up"
-    for marker in ("замедленная", "замедленный", "замедленное", "замедленные", "замедленную"):
+    for marker in (
+        "замедленная",
+        "замедленный",
+        "замедленное",
+        "замедленные",
+        "замедленную",
+    ):
         assert classify_music_version(f"Песня {marker}") == "slowed"
-
 
 
 def test_popularity_breaks_ties_between_equally_relevant_recordings():
@@ -273,7 +283,11 @@ def test_artist_only_search_ranks_tracks_by_artist_and_popularity():
         [
             {"title": "Rare Track", "artist": "Artist", "view_count": 10},
             {"title": "Hit Track", "artist": "Artist", "view_count": 40_000_000},
-            {"title": "Popular Wrong Artist", "artist": "Other Artist", "view_count": 100_000_000},
+            {
+                "title": "Popular Wrong Artist",
+                "artist": "Other Artist",
+                "view_count": 100_000_000,
+            },
         ],
         "Artist",
         expected={"artist": "Artist"},
@@ -286,17 +300,24 @@ def test_artist_only_search_ranks_tracks_by_artist_and_popularity():
 
 def test_common_russian_title_words_are_not_treated_as_versions():
     for title in (
-        "Минус на минус", "Минус один", "Плюс на минус",
-        "Пародия на любовь", "Акустика", "Концерт",
-        "Концерт в рок-клубе", "Slowed",
+        "Минус на минус",
+        "Минус один",
+        "Плюс на минус",
+        "Пародия на любовь",
+        "Акустика",
+        "Концерт",
+        "Концерт в рок-клубе",
+        "Slowed",
     ):
         assert classify_music_version(title) == "original_or_unspecified"
 
 
 def test_explicit_russian_instrumental_labels_are_classified():
     for title in (
-        "Песня (минусовка)", "Песня — минус версия",
-        "Песня (минус)", "Песня — минус",
+        "Песня (минусовка)",
+        "Песня — минус версия",
+        "Песня (минус)",
+        "Песня — минус",
     ):
         assert classify_music_version(title) == "instrumental"
 
@@ -332,17 +353,19 @@ def test_non_flat_channel_can_support_artist_identity():
     assert assessed["artist_match_score"] >= 0.84
 
 
-
 def test_duration_similarity_is_a_soft_ranking_signal():
     expected = {"artist": "Artist", "title": "Song", "duration": 180}
     close = assess_music_candidate(
-        {"title": "Song", "artist": "Artist", "duration": 184}, expected,
+        {"title": "Song", "artist": "Artist", "duration": 184},
+        expected,
     )
     far = assess_music_candidate(
-        {"title": "Song", "artist": "Artist", "duration": 250}, expected,
+        {"title": "Song", "artist": "Artist", "duration": 250},
+        expected,
     )
     missing = assess_music_candidate(
-        {"title": "Song", "artist": "Artist"}, expected,
+        {"title": "Song", "artist": "Artist"},
+        expected,
     )
 
     assert close["duration_adjustment"] > 0
@@ -366,10 +389,12 @@ def test_identity_verdict_distinguishes_missing_artist_from_mismatch():
     expected = {"artist": "Artist", "title": "Halo"}
     uncertain = evaluate_candidate_identity({"title": "Halo"}, expected)
     rejected = evaluate_candidate_identity(
-        {"title": "Halo", "artist": "Different Artist"}, expected,
+        {"title": "Halo", "artist": "Different Artist"},
+        expected,
     )
     confirmed = evaluate_candidate_identity(
-        {"title": "Halo", "artist": "Artist"}, expected,
+        {"title": "Halo", "artist": "Artist"},
+        expected,
     )
 
     assert uncertain["status"] == "uncertain"
@@ -397,7 +422,33 @@ def test_identity_verdict_matches_mixed_script_artist_in_provider_title():
             "artist": "YouTube",
             "channel": "YouTube",
         },
-        {"artist": "Gи4иk", "title": "Halo"},
+        {"artist": "Gичиk", "title": "Halo"},
     )
 
     assert verdict == {"status": "confirmed", "reason": "artist_in_title"}
+
+
+def test_classifies_bass_boosted_reverb_and_8d_versions():
+    assert classify_music_version("Song (Bass Boosted)") == "bass_boosted"
+    assert classify_music_version("Song Reverb") == "reverb"
+    assert classify_music_version("Song 8D Audio") == "8d"
+
+
+def test_cover_and_live_markers_survive_official_upload_suffixes():
+    assert classify_music_version("Song (Cover) Official Audio") == "cover"
+    assert classify_music_version("Song (Live) Official Video") == "live"
+    assert classify_music_version("Cover Me") == "original_or_unspecified"
+    assert classify_music_version("Live and Let Die") == "original_or_unspecified"
+
+
+def test_new_version_types_are_scored_without_missing_penalty_keys():
+    for title, version in (
+        ("Song Bass Boosted", "bass_boosted"),
+        ("Song Reverb", "reverb"),
+        ("Song 8D Audio", "8d"),
+    ):
+        assessed = assess_music_candidate(
+            {"title": title, "artist": "Artist"},
+            {"artist": "Artist", "title": "Song"},
+        )
+        assert assessed["version_type"] == version

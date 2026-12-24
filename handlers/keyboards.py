@@ -8,27 +8,36 @@ JOKE_BUTTON = "Пошутить"
 MUSIC_BUTTON = "Поиск музыки"
 # Keep labels from keyboards already delivered to Telegram clients working
 # until users receive a refreshed reply keyboard.
-MUSIC_BUTTON_ALIASES = frozenset({
-    MUSIC_BUTTON,
-    "Музыка",
-    "Музыка ",
-    "Музыка 🎵",
-})
+MUSIC_BUTTON_ALIASES = frozenset(
+    {
+        MUSIC_BUTTON,
+        "Музыка",
+        "Музыка ",
+        "Музыка 🎵",
+    }
+)
 RESET_HISTORY_BUTTON = "Очистить историю"
 POPULAR_BUTTON = "Топ треков"
 
-SYSTEM_REPLY_BUTTONS = frozenset({
-    POPULAR_BUTTON,
-    HELP_BUTTON,
-    JOKE_BUTTON,
-    RESET_HISTORY_BUTTON,
-    "Помощь",
-    "Расскажи шутку",
-    "Сбросить память",
-}) | MUSIC_BUTTON_ALIASES
+SYSTEM_REPLY_BUTTONS = (
+    frozenset(
+        {
+            POPULAR_BUTTON,
+            HELP_BUTTON,
+            JOKE_BUTTON,
+            RESET_HISTORY_BUTTON,
+            "Помощь",
+            "Расскажи шутку",
+            "Сбросить память",
+        }
+    )
+    | MUSIC_BUTTON_ALIASES
+)
 
 
-def build_main_keyboard(chat_id: int | None = None) -> types.ReplyKeyboardMarkup | types.ReplyKeyboardRemove:
+def build_main_keyboard(
+    chat_id: int | None = None,
+) -> types.ReplyKeyboardMarkup | types.ReplyKeyboardRemove:
     """Создаёт пользовательскую клавиатуру, скрывая её в административной группе."""
     # Telegram group and supergroup IDs are negative. User reply keyboards
     # belong only in private chats; never expose them in group conversations.

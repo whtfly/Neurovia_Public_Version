@@ -9,11 +9,13 @@
 ## Features
 
 - **AI assistant:** conversational AI with history, specialized roles, help with learning and programming, translation, writing, and humor.
-- **Music:** audio search and downloads, song lyrics, track continuation, music recognition, and popular-track discovery. YouTube bot-check/sign-in failures suppress YouTube choices for the current search session; a new search restores them. Artist parsing is best-effort, and cookie-based authentication or CAPTCHA bypass is intentionally unsupported.
+- **Music:** audio search and downloads, song lyrics, track continuation, and popular-track discovery. Voice messages are transcribed through Whisper and handled as text; audio-based song recognition is not provided. The modular `music/` subsystem separates domain, ports, application workflows, provider infrastructure, Telegram presentation, and runtime composition. Search and download work use bounded queues, deadlines, cancellation, and provider fallback. Top-10 lookups use a bounded background worker pool with four workers, eight pending slots, and at most one pending lookup per user. YouTube bot-check/sign-in failures suppress YouTube choices for the current search session; a new search restores them. Artist parsing is best-effort, and cookie-based authentication or CAPTCHA bypass is intentionally unsupported.
 - **Multimedia:** photo and sticker analysis, speech recognition for Telegram voice messages.
 - **User tools:** interactive main menu, conversation history cleanup, and cancellation of music operations.
 - **Administration:** user registry, user profiles, moderation, API diagnostics, and access control.
 - **Operations:** request limits, persistent Groq quotas, SQLite caching, daily reports, Silent Chat, and a separate Control Manager.
+
+The music runtime has distinct ordinary audio-search, lyrics-led candidate-search, and direct-discovery paths. Their coordinators share provider infrastructure but have different inputs, identity checks, deadlines, and fallback rules. See [Music Architecture](docs/MUSIC_ARCHITECTURE.md) before consolidating or removing modules.
 
 See the [Feature Catalog](docs/FEATURES.md) for supported scenarios, commands, and limitations.
 
@@ -27,12 +29,13 @@ See the [Feature Catalog](docs/FEATURES.md) for supported scenarios, commands, a
 | [Developer Guide](docs/DEVELOPMENT.md) | Architecture, contribution rules, tests, and engineering conventions |
 | [Control Manager](docs/CONTROL_MANAGER.md) | Remote management of the main process |
 | [Architecture Decision Records](docs/adr/README.md) | Decisions about SQLite, IPC, quotas, and task queues |
+| [Deprecation Register](docs/DEPRECATIONS.md) | Compatibility paths and conditions for safe removal |
 
 ## Technology Stack
 
 - Python 3.11+
 - pyTelegramBotAPI, Groq API
-- yt-dlp, ytmusicapi, ShazamIO, LyricsGenius
+- yt-dlp, ytmusicapi, Genius HTTP API, LRCLIB
 - Pillow, psutil, requests
 - SQLite
 - FFmpeg/FFprobe; Node.js may be required for certain YouTube scenarios
@@ -54,6 +57,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m pip check
 Copy-Item .env.example .env
 ```
 
@@ -72,15 +76,34 @@ If PowerShell blocks virtual-environment activation, use the interpreter directl
 
 All settings are documented in [`.env.example`](.env.example) and the [configuration guide](docs/CONFIGURATION.md). Never commit `.env` files, tokens, or API keys.
 
-## Tests and Code Quality
+## Rebuilding the Virtual Environment
 
-Install development dependencies and run:
+For a clean dependency refresh, preserve the old environment instead of deleting it immediately. Run from the project root in PowerShell:
 
 ```powershell
-python -m pip install -r requirements-dev.txt
-python -m pytest -q
-ruff check .
+if (Test-Path .venv) {
+    Rename-Item .venv ".venv.backup-$(Get-Date -Format yyyyMMdd-HHmmss)"
+}
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip check
 ```
+
+The backup can be removed after the new environment is verified. Keep the existing `.env`, SQLite databases, logs, downloads, and other runtime data: recreating `.venv` does not require touching them. The repository currently uses version ranges for several dependencies and does not provide a fully pinned lock file, so a fresh environment may resolve newer compatible releases. Record `python -m pip freeze` when diagnosing a dependency-specific regression.
+
+## Tests and Code Quality
+
+Run the checks in the new environment:
+
+```powershell
+python -m ruff check .
+python -m mypy
+python -m compileall -q .
+python -m pytest -q
+```
+
+The CI workflow runs these static/type/compile checks and the full pytest suite on Python 3.11 for Linux and Windows. A local `pip check` verifies installed package metadata consistency; it does not replace runtime or regression tests.
 
 ## Data and Logs
 

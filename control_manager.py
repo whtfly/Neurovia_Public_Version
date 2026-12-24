@@ -19,16 +19,22 @@ from dotenv import load_dotenv
 from telebot import TeleBot, types
 
 from core.process_supervisor import ProcessSupervisor
+from core.bot_status import BotStatusSync, load_bot_status_settings
 from core.single_instance import SingleInstanceLock
 from presentation.telegram_delivery import install_message_safety
 from core.command_cleanup import CommandMessageCleaner, format_actor_html
 from core.system_monitor import collect_resource_lines, format_uptime
 from core.telegram_identity import initialize_bot_identity
-from core.telegram_connection import _TelegramPollingConnectionMonitor
+from core.telegram_connection import (
+    TelegramRetryTracker,
+    _TelegramPollingConnectionMonitor,
+)
 from core.time_utils import TimezoneFormatter
 from core.diagnostic_formatters import render_diagnostic_report
 from services.runtime_metrics import RuntimeMetrics
-from security.admin.command_registry import CONTROL_COMMANDS as CONTROL_COMMAND_DEFINITIONS
+from security.admin.command_registry import (
+    CONTROL_COMMANDS as CONTROL_COMMAND_DEFINITIONS,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 logger = logging.getLogger("neurovia.control_manager")
@@ -60,7 +66,9 @@ def _parse_admin_ids() -> frozenset[int]:
             try:
                 values.add(int(item))
             except ValueError as exc:
-                raise ValueError("ADMIN_IDS должен содержать числовые Telegram ID через запятую.") from exc
+                raise ValueError(
+                    "ADMIN_IDS должен содержать числовые Telegram ID через запятую."
+                ) from exc
     legacy_id = os.getenv("ADMIN_ID", "").strip()
     if legacy_id:
         try:
@@ -77,12 +85,16 @@ def load_settings() -> ControlSettings:
     load_dotenv(BASE_DIR / ".env")
     token = os.getenv("CONTROL_BOT_TOKEN", "").strip()
     if not token:
-        raise ValueError("Не задан CONTROL_BOT_TOKEN в .env (токен отдельного управляющего бота).")
+        raise ValueError(
+            "Не задан CONTROL_BOT_TOKEN в .env (токен отдельного управляющего бота)."
+        )
 
     try:
         admin_chat_id = int(os.getenv("ADMIN_CHAT_ID", "0"))
     except ValueError as exc:
-        raise ValueError("ADMIN_CHAT_ID должен быть числовым ID Telegram-группы.") from exc
+        raise ValueError(
+            "ADMIN_CHAT_ID должен быть числовым ID Telegram-группы."
+        ) from exc
     if not admin_chat_id:
         raise ValueError("Не задан ADMIN_CHAT_ID в .env.")
 
@@ -92,7 +104,9 @@ def load_settings() -> ControlSettings:
     try:
         owner_id = int(os.getenv("ADMIN_ID", "0"))
     except ValueError as exc:
-        raise ValueError("ADMIN_ID должен быть числовым Telegram ID владельца.") from exc
+        raise ValueError(
+            "ADMIN_ID должен быть числовым Telegram ID владельца."
+        ) from exc
     if owner_id < 0:
         raise ValueError("ADMIN_ID владельца не может быть отрицательным.")
     if owner_id and owner_id not in admin_ids:
@@ -132,7 +146,10 @@ def load_settings() -> ControlSettings:
                     "Не удалось определить настоящий Python через NEUROVIA_PYTHON. "
                     "Укажи путь непосредственно к python.exe из .venv."
                 ) from exc
-            if interpreter.name.lower() not in {"python.exe", "pythonw.exe"} or not interpreter.is_file():
+            if (
+                interpreter.name.lower() not in {"python.exe", "pythonw.exe"}
+                or not interpreter.is_file()
+            ):
                 raise ValueError(
                     "NEUROVIA_PYTHON должен разрешаться в настоящий python.exe/pythonw.exe."
                 )
@@ -149,12 +166,16 @@ def load_settings() -> ControlSettings:
         controller_python = Path(sys.executable).resolve()
         if controller_python.name.lower() == "pythonw.exe":
             console_python = controller_python.with_name("python.exe")
-            python_executable = console_python if console_python.is_file() else controller_python
+            python_executable = (
+                console_python if console_python.is_file() else controller_python
+            )
         else:
             python_executable = controller_python
 
     if not python_executable.is_file():
-        raise FileNotFoundError(f"Python для запуска Neurovia не найден: {python_executable}")
+        raise FileNotFoundError(
+            f"Python для запуска Neurovia не найден: {python_executable}"
+        )
 
     return ControlSettings(
         token=token,
@@ -169,7 +190,9 @@ def load_settings() -> ControlSettings:
 class ControlManager:
     """Allow-listed Telegram commands backed by one fixed local process supervisor."""
 
-    def __init__(self, bot: TeleBot, settings: ControlSettings, supervisor: ProcessSupervisor):
+    def __init__(
+        self, bot: TeleBot, settings: ControlSettings, supervisor: ProcessSupervisor
+    ):
         self.bot = bot
         self.settings = settings
         self.supervisor = supervisor
@@ -186,26 +209,92 @@ class ControlManager:
         self._wipe_lock = threading.Lock()
         self._wipe_in_progress = False
         self.shutdown_event = threading.Event()
-        self.bot.register_message_handler(
-            self.request_wipe, commands=["wipe"]
+        self.bot_status_sync = BotStatusSync(
+            os.getenv("TELEGRAM_TOKEN"),
+            load_bot_status_settings(),
         )
-        self.bot.register_message_handler(
-            self.confirm_wipe, commands=["wipe_confirm"]
-        )
+        self._status_monitor_stop = threading.Event()
+        self._status_monitor_thread = None
+        self._unexpected_exit_reported = False
+        self.bot.register_message_handler(self.request_wipe, commands=["wipe"])
+        self.bot.register_message_handler(self.confirm_wipe, commands=["wipe_confirm"])
         self.bot.register_callback_query_handler(
             self.handle_callback,
             func=lambda call: bool(
                 getattr(call, "data", "")
-                and (
-                    call.data.startswith("nvctl:")
-                    or call.data.startswith("nvctl2:")
-                )
+                and (call.data.startswith("nvctl:") or call.data.startswith("nvctl2:"))
             ),
         )
         self.bot.register_message_handler(
             self.handle_command,
-            commands=["start", "pause", "stop", "shutdown", "restart", "status", "diagnostics"],
+            commands=[
+                "start",
+                "pause",
+                "stop",
+                "shutdown",
+                "restart",
+                "status",
+                "diagnostics",
+            ],
         )
+
+    def start_status_monitor(self) -> bool:
+        """Start a lightweight watcher for unexpected main-process termination."""
+        if self._status_monitor_thread is not None and self._status_monitor_thread.is_alive():
+            return False
+        self._status_monitor_stop.clear()
+        thread = threading.Thread(
+            target=self._monitor_main_process,
+            name="NeuroviaMainProcessStatus",
+            daemon=True,
+        )
+        self._status_monitor_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            self._status_monitor_thread = None
+            logger.warning(
+                "Could not start the main-process status monitor; "
+                "emergency bot-name synchronization is unavailable.",
+                exc_info=True,
+            )
+            return False
+        return True
+
+    def stop_status_monitor(self, timeout: float = 2.0) -> bool:
+        """Stop the process watcher without delaying controller shutdown."""
+        self._status_monitor_stop.set()
+        thread = self._status_monitor_thread
+        if thread is None:
+            return True
+        if thread is threading.current_thread():
+            return False
+        thread.join(max(0.0, timeout))
+        stopped = not thread.is_alive()
+        if stopped:
+            self._status_monitor_thread = None
+        return stopped
+
+    def _monitor_main_process(self) -> None:
+        """Apply the offline name when an expected main process disappears."""
+        while not self._status_monitor_stop.is_set():
+            try:
+                state = self.supervisor.status()
+                if state.get("running"):
+                    self._unexpected_exit_reported = False
+                elif state.get("expected_running") and not self._unexpected_exit_reported:
+                    if not self.bot_status_sync.enabled:
+                        self._unexpected_exit_reported = True
+                    else:
+                        self._unexpected_exit_reported = bool(
+                            self.bot_status_sync.sync("offline")
+                        )
+            except Exception:
+                logger.warning(
+                    "Could not inspect Neurovia process for bot status synchronization.",
+                    exc_info=True,
+                )
+            self._status_monitor_stop.wait(0.5)
 
     def _is_owner(self, message) -> bool:
         return (
@@ -324,7 +413,9 @@ class ControlManager:
             self._reset_wipe_state()
             logger.exception("Could not start asynchronous wipe launcher.")
             try:
-                self.bot.reply_to(message, "❌ Не удалось запустить подготовку очистки.")
+                self.bot.reply_to(
+                    message, "❌ Не удалось запустить подготовку очистки."
+                )
             except Exception:
                 logger.exception("Could not report wipe launcher startup failure.")
 
@@ -368,8 +459,8 @@ class ControlManager:
                 self.bot.reply_to(
                     message,
                     "❌ <b>PROTOCOL ZERO · НЕ ЗАПУЩЕН</b>\n\n"
-                "Не удалось открыть процесс очистки. Neurovia продолжает работу. "
-                "Удаление данных не начиналось.",
+                    "Не удалось открыть процесс очистки. Neurovia продолжает работу. "
+                    "Удаление данных не начиналось.",
                     parse_mode="HTML",
                 )
             except Exception:
@@ -403,7 +494,9 @@ class ControlManager:
                 try:
                     cleanup_process.terminate()
                 except Exception:
-                    logger.exception("Could not terminate cleanup worker; trying wait/kill.")
+                    logger.exception(
+                        "Could not terminate cleanup worker; trying wait/kill."
+                    )
                 try:
                     cleanup_process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -451,7 +544,9 @@ class ControlManager:
                 parse_mode="HTML",
             )
         except Exception:
-            logger.exception("Could not send wipe completion notice; continuing shutdown.")
+            logger.exception(
+                "Could not send wipe completion notice; continuing shutdown."
+            )
         finally:
             self.shutdown_event.set()
             self.bot.stop_polling()
@@ -473,7 +568,8 @@ class ControlManager:
                 commands = CONTROL_COMMANDS
                 if admin_id != self.settings.owner_id:
                     commands = tuple(
-                        command for command in CONTROL_COMMANDS
+                        command
+                        for command in CONTROL_COMMANDS
                         if command.command != "wipe"
                     )
                 self.bot.set_my_commands(
@@ -483,16 +579,24 @@ class ControlManager:
                         user_id=admin_id,
                     ),
                 )
-            logger.info("Control bot command menu registered for %s admin(s).", len(self.settings.admin_ids))
+            logger.info(
+                "Control bot command menu registered for %s admin(s).",
+                len(self.settings.admin_ids),
+            )
         except Exception:
             logger.exception("Could not configure Telegram controller command menu.")
 
     def _is_authorized(self, message) -> bool:
         user = getattr(message, "from_user", None)
-        chat = getattr(message, "chat", None) or getattr(getattr(message, "message", None), "chat", None)
+        chat = getattr(message, "chat", None) or getattr(
+            getattr(message, "message", None), "chat", None
+        )
         actor_id = getattr(user, "id", None)
         chat_id = getattr(chat, "id", None)
-        allowed = chat_id == self.settings.admin_chat_id and actor_id in self.settings.admin_ids
+        allowed = (
+            chat_id == self.settings.admin_chat_id
+            and actor_id in self.settings.admin_ids
+        )
         if not allowed:
             logger.warning(
                 "Rejected controller command | chat_id=%s | actor_id=%s",
@@ -560,22 +664,30 @@ class ControlManager:
     def _confirmation_markup(self, token):
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(
-            types.InlineKeyboardButton("✅ Подтвердить", callback_data=f"nvctl2:confirm:{token}"),
-            types.InlineKeyboardButton("❌ Отмена", callback_data=f"nvctl2:cancel:{token}"),
+            types.InlineKeyboardButton(
+                "✅ Подтвердить", callback_data=f"nvctl2:confirm:{token}"
+            ),
+            types.InlineKeyboardButton(
+                "❌ Отмена", callback_data=f"nvctl2:cancel:{token}"
+            ),
         )
         return markup
 
     @staticmethod
     def _metric_html(value):
         escaped = html.escape(str(value))
-        return re.sub(r"(?<![\w])(\d+(?:\.\d+)?(?:%| МБ| ГБ)?)", r"<code>\1</code>", escaped)
+        return re.sub(
+            r"(?<![\w])(\d+(?:\.\d+)?(?:%| МБ| ГБ)?)", r"<code>\1</code>", escaped
+        )
 
     def _status_text(self) -> str:
         """Compact one-glance health summary; detailed checks belong to diagnostics."""
         state = self.supervisor.status()
         state = state if isinstance(state, dict) else {}
 
-        expected_running = bool(state.get("expected_running", state.get("running", False)))
+        expected_running = bool(
+            state.get("expected_running", state.get("running", False))
+        )
         startup_pending = bool(state.get("starting"))
         if not state.get("running"):
             if expected_running:
@@ -641,29 +753,49 @@ class ControlManager:
             activity,
         ]
         if resource_warnings:
-            lines.extend([
-                "",
-                "<b>⚠️ Нагрузка требует внимания</b>",
-                *[f"• {html.escape(item.split(': ', 1)[-1])}" for item in resource_warnings[:4]],
-            ])
+            lines.extend(
+                [
+                    "",
+                    "<b>⚠️ Нагрузка требует внимания</b>",
+                    *[
+                        f"• {html.escape(item.split(': ', 1)[-1])}"
+                        for item in resource_warnings[:4]
+                    ],
+                ]
+            )
         return "\n".join(lines)
 
     def _status_check_markup(self):
         markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton("📊 Проверить статус", callback_data="nvctl2:refresh"))
+        markup.add(
+            types.InlineKeyboardButton(
+                "📊 Проверить статус", callback_data="nvctl2:refresh"
+            )
+        )
         return markup
 
     def _status_refresh_markup(self):
         """Refresh the compact status message without exposing process controls."""
         markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton("🔄 Обновить", callback_data="nvctl2:refresh_status"))
+        markup.add(
+            types.InlineKeyboardButton(
+                "🔄 Обновить", callback_data="nvctl2:refresh_status"
+            )
+        )
         return markup
 
     def _edit_panel(self, call, text=None):
-        self.bot.edit_message_text(text or self._status_text(), call.message.chat.id,
-                                   call.message.message_id, reply_markup=self._status_markup(), parse_mode="HTML")
+        self.bot.edit_message_text(
+            text or self._status_text(),
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=self._status_markup(),
+            parse_mode="HTML",
+        )
 
-    def _schedule_status_refresh(self, chat_id, message_id=None, timeout=30.0, *, operation="start"):
+    def _schedule_status_refresh(
+        self, chat_id, message_id=None, timeout=30.0, *, operation="start"
+    ):
         """Update the initiating message when the process startup result is known."""
         if not isinstance(chat_id, int):
             return
@@ -704,13 +836,21 @@ class ControlManager:
                         )
                         publish(result)
                         return
-                    if not last_state.get("running") and last_state.get("expected_running"):
+                    if not last_state.get("running") and last_state.get(
+                        "expected_running"
+                    ):
                         break
-                    if not last_state.get("running") and last_state.get("exit_code") not in (None, 0):
+                    if not last_state.get("running") and last_state.get(
+                        "exit_code"
+                    ) not in (None, 0):
                         break
                 except Exception:
-                    logger.exception("Could not verify Neurovia operation | operation=%s", operation)
-                    publish("❌ Не удалось проверить результат операции. Подробности — в локальном журнале.")
+                    logger.exception(
+                        "Could not verify Neurovia operation | operation=%s", operation
+                    )
+                    publish(
+                        "❌ Не удалось проверить результат операции. Подробности — в локальном журнале."
+                    )
                     return
                 time.sleep(0.5)
 
@@ -790,7 +930,10 @@ class ControlManager:
                         if state.get("running") and state.get("connected"):
                             result = "🔄 Neurovia перезапущена."
                             break
-                        if not state.get("running") and state.get("exit_code") not in (None, 0):
+                        if not state.get("running") and state.get("exit_code") not in (
+                            None,
+                            0,
+                        ):
                             result = (
                                 "❌ Не удалось запустить Neurovia после остановки "
                                 f"(код {state.get('exit_code')}). Подробности — в локальном журнале."
@@ -832,7 +975,10 @@ class ControlManager:
         except Exception:
             with self._operation_lock:
                 self._active_operation = None
-            logger.exception("Could not start background lifecycle operation | operation=%s", operation)
+            logger.exception(
+                "Could not start background lifecycle operation | operation=%s",
+                operation,
+            )
             try:
                 self.bot.edit_message_text(
                     "❌ Не удалось запустить фоновую операцию управления.",
@@ -842,7 +988,9 @@ class ControlManager:
                     parse_mode="HTML",
                 )
             except Exception:
-                logger.exception("Could not publish background operation startup failure.")
+                logger.exception(
+                    "Could not publish background operation startup failure."
+                )
             return False
 
     def _prune_confirmations(self, now=None) -> None:
@@ -883,12 +1031,16 @@ class ControlManager:
         try:
             self.bot.delete_message(chat_id, message_id)
         except Exception:
-            logger.exception("Could not delete expired confirmation message | token=%s", token)
+            logger.exception(
+                "Could not delete expired confirmation message | token=%s", token
+            )
 
         try:
             self.bot.send_message(chat_id, "⌛ Время подтверждения истекло.")
         except Exception:
-            logger.exception("Could not send confirmation-expired notice | token=%s", token)
+            logger.exception(
+                "Could not send confirmation-expired notice | token=%s", token
+            )
 
     def _ask_confirmation(self, action, actor_id, call=None, message=None):
         self._prune_confirmations()
@@ -994,7 +1146,9 @@ class ControlManager:
         except Exception:
             with self._confirmation_lock:
                 self._pending_confirmations.pop(token, None)
-            logger.exception("Could not publish confirmation prompt | action=%s", action)
+            logger.exception(
+                "Could not publish confirmation prompt | action=%s", action
+            )
             raise
 
     def _start_action(self):
@@ -1086,7 +1240,9 @@ class ControlManager:
     def handle_callback(self, call):
         """Authorize and dispatch controller inline-button actions."""
         if not self._is_authorized(call):
-            self.bot.answer_callback_query(call.id, "⛔ Недостаточно прав.", show_alert=True)
+            self.bot.answer_callback_query(
+                call.id, "⛔ Недостаточно прав.", show_alert=True
+            )
             return
         if self._wipe_in_progress:
             self.bot.answer_callback_query(
@@ -1178,11 +1334,7 @@ class ControlManager:
             with self._confirmation_lock:
                 pending = self._pending_confirmations.get(token)
                 expired = pending is not None and now > pending[2]
-                valid = (
-                    pending is not None
-                    and pending[1] == actor_id
-                    and not expired
-                )
+                valid = pending is not None and pending[1] == actor_id and not expired
                 if valid:
                     self._pending_confirmations.pop(token, None)
 
@@ -1209,12 +1361,16 @@ class ControlManager:
                 return
 
             if action == "cancel":
-                self._edit_panel(call, "❌ Действие отменено.\n\n" + self._status_text())
+                self._edit_panel(
+                    call, "❌ Действие отменено.\n\n" + self._status_text()
+                )
                 return
 
             operation = pending[0]
             if operation in {"stop", "shutdown", "restart"}:
-                lifecycle_operation = "stop" if operation in {"stop", "shutdown"} else "restart"
+                lifecycle_operation = (
+                    "stop" if operation in {"stop", "shutdown"} else "restart"
+                )
                 if not self._start_lifecycle_operation(
                     call.message.chat.id,
                     call.message.message_id,
@@ -1265,7 +1421,9 @@ class ControlManager:
                     shell=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                detected_version = (version_result.stdout or version_result.stderr or "").strip()
+                detected_version = (
+                    version_result.stdout or version_result.stderr or ""
+                ).strip()
                 if version_result.returncode == 0 and detected_version:
                     python_version = detected_version
                 else:
@@ -1306,7 +1464,11 @@ class ControlManager:
             f"Lifecycle IPC: {'🟢 подключён' if state.get('connected') else '⚪ не подключён'}",
             f"PID приложения: <code>{state.get('pid') if state.get('pid') is not None else '—'}</code>",
             f"PID загрузчика: <code>{state.get('launcher_pid') if state.get('launcher_pid') is not None else '—'}</code>",
-            f"RAM процесса: <code>{state['memory_mb']:.1f} МБ</code>" if isinstance(state.get("memory_mb"), (int, float)) and not isinstance(state.get("memory_mb"), bool) and state["memory_mb"] >= 0 else "RAM процесса: <code>н/д</code>",
+            f"RAM процесса: <code>{state['memory_mb']:.1f} МБ</code>"
+            if isinstance(state.get("memory_mb"), (int, float))
+            and not isinstance(state.get("memory_mb"), bool)
+            and state["memory_mb"] >= 0
+            else "RAM процесса: <code>н/д</code>",
             f"Режим технических работ: {'🟢 включён' if state.get('maintenance') else '⚪ выключен'}",
         ]
         exit_code = state.get("exit_code")
@@ -1324,7 +1486,9 @@ class ControlManager:
             footer="Отчёт содержит только окружение и состояние межпроцессного управления.",
         )
 
-    def _send_command_message(self, message, text, *, reply_markup=None, contains_html=False):
+    def _send_command_message(
+        self, message, text, *, reply_markup=None, contains_html=False
+    ):
         body = text if contains_html else html.escape(str(text))
         if self.command_cleaner is None:
             return self.bot.reply_to(
@@ -1348,7 +1512,10 @@ class ControlManager:
         if not self._is_authorized(message):
             return
         if self._wipe_in_progress:
-            self.bot.reply_to(message, "⏳ Выполняется экстренная очистка. Команды временно недоступны.")
+            self.bot.reply_to(
+                message,
+                "⏳ Выполняется экстренная очистка. Команды временно недоступны.",
+            )
             return
 
         text = (getattr(message, "text", "") or "").strip()
@@ -1435,7 +1602,10 @@ class ControlManager:
                     "Не удалось выполнить команду управления. Подробности записаны в локальный журнал.",
                 )
             except Exception:
-                logger.exception("Could not send controller command failure notice | command=%s", command)
+                logger.exception(
+                    "Could not send controller command failure notice | command=%s",
+                    command,
+                )
             return
 
         if cleanup_allowed:
@@ -1449,80 +1619,45 @@ class ControlManager:
                 self.command_cleaner.cleanup_after_success(message)
 
 
-class _TelegramRetryLogState:
-    """Track failures within one Telegram outage without flooding the log."""
-
-    def __init__(self) -> None:
-        self.failures = 0
-        self.logged_errors = set()
-
-
-def _safe_telegram_error_message(error: Exception) -> str:
-    """Return a stable, secret-free error description suitable for persistent logs."""
-    description = str(error)
-    # Telegram Bot API URLs embed the bot token in the path.
-    description = re.sub(
-        r"(?i)(/bot)[^/\s?#]+",
-        r"\1[REDACTED]",
-        description,
-    )
-    description = re.sub(
-        r"(?i)\bbot\d{6,}:[A-Za-z0-9_-]{20,}\b",
-        "bot[REDACTED]",
-        description,
-    )
-    # urllib3 includes connection object addresses in exception strings. They
-    # change on every attempt and must not make identical outages look unique.
-    return re.sub(r"0x[0-9a-fA-F]+", "0x<address>", description)
-
-
 def _log_telegram_retry_failure(
-    state: _TelegramRetryLogState,
+    state: TelegramRetryTracker,
     message: str,
     retry_delay: float,
     error: Exception,
 ) -> None:
-    """Log each distinct sanitized error once and emit a reminder every 12 retries."""
-    state.failures += 1
-    safe_error = _safe_telegram_error_message(error)
-    signature = (type(error), safe_error)
-    if signature not in state.logged_errors:
-        state.logged_errors.add(signature)
-        # Do not attach exc_info: third-party tracebacks may contain the bot
-        # token in Telegram API request URLs.
-        logger.error(
+    """Log distinct sanitized Telegram failures and periodic reminders."""
+    event = state.record_failure(error)
+    if event.is_new_signature:
+        state.logger.error(
             "%s; %s: %s; retrying in %.1f seconds.",
             message,
-            type(error).__name__,
-            safe_error,
+            event.error_type,
+            event.safe_message,
             retry_delay,
         )
-    elif state.failures % 12 == 0:
-        logger.warning(
+    elif event.is_reminder:
+        state.logger.warning(
             "%s Telegram is still unavailable after %s failed attempts; "
             "retries continue in %.1f seconds.",
             message,
-            state.failures,
+            event.failures,
             retry_delay,
         )
 
 
-def _log_telegram_retry_recovery(
-    state: _TelegramRetryLogState, service: str
-) -> None:
-    if state.failures:
-        logger.info(
+def _log_telegram_retry_recovery(state: TelegramRetryTracker, service: str) -> None:
+    failures = state.record_recovery()
+    if failures:
+        state.logger.info(
             "Control Manager %s connection recovered after %s failed attempt(s).",
             service,
-            state.failures,
+            failures,
         )
-        state.failures = 0
-        state.logged_errors.clear()
 
 
 def _initialize_control_bot(bot, retry_delay: float = 5.0):
     """Retry the initial Telegram getMe call instead of aborting the controller."""
-    retry_log_state = _TelegramRetryLogState()
+    retry_log_state = TelegramRetryTracker(logger_instance=logger)
     while True:
         try:
             identity = initialize_bot_identity(bot)
@@ -1545,7 +1680,7 @@ def _run_control_polling(
     bot, retry_delay: float = 5.0, shutdown_event: threading.Event | None = None
 ) -> None:
     """Keep the independent controller alive and monitor its own Telegram connection."""
-    retry_log_state = _TelegramRetryLogState()
+    retry_log_state = TelegramRetryTracker(logger_instance=logger)
     connection_monitor = _TelegramPollingConnectionMonitor(bot)
     connection_monitor.install()
     connection_monitor.mark_polling_started()
@@ -1585,13 +1720,17 @@ def _run_control_polling(
 
 def _control_manager_singleton(method):
     """Allow only one Control Manager process for this project directory."""
+
     def wrapper(*args, **kwargs):
         lock = SingleInstanceLock(BASE_DIR / "logs" / ".control-manager.lock")
         with lock as acquired:
             if not acquired:
-                logger.warning("Could not acquire the Control Manager singleton lock; another instance may be running.")
+                logger.warning(
+                    "Could not acquire the Control Manager singleton lock; another instance may be running."
+                )
                 return
             return method(*args, **kwargs)
+
     return wrapper
 
 
@@ -1623,13 +1762,20 @@ def main() -> None:
 
         bot_identity = _initialize_control_bot(bot)
         controller.configure_commands()
-        identity_label = f"@{bot_identity.username}" if bot_identity.username else f"ID {bot_identity.bot_id}"
+        controller.start_status_monitor()
+        identity_label = (
+            f"@{bot_identity.username}"
+            if bot_identity.username
+            else f"ID {bot_identity.bot_id}"
+        )
         logger.info("Neurovia Control Manager connected as %s.", identity_label)
         _run_control_polling(bot, shutdown_event=controller.shutdown_event)
     except Exception:
         logger.exception("Neurovia Control Manager failed.")
         raise
     finally:
+        if "controller" in locals():
+            controller.stop_status_monitor()
         if supervisor is not None:
             supervisor.close()
 

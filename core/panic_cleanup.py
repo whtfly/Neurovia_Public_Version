@@ -4,6 +4,7 @@
 консоли, создаёт новый журнал очистки и отправляет итоговый отчёт через Telegram
 без запуска основного бота и polling.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -44,7 +45,11 @@ if os.name == "nt":
 
 
 def _paint(value: str, color: str) -> str:
-    return f"{color}{value}{_RESET}" if getattr(sys.stdout, "isatty", lambda: False)() else value
+    return (
+        f"{color}{value}{_RESET}"
+        if getattr(sys.stdout, "isatty", lambda: False)()
+        else value
+    )
 
 
 class CleanupCancelled(Exception):
@@ -58,11 +63,15 @@ def _wait_for_process_exit(
     cancel_file: str | Path | None = None,
 ) -> bool:
     """Wait without killing either process; cancellation never touches user data."""
+
     def cancellation_requested() -> bool:
         return cancel_file is not None and Path(cancel_file).exists()
 
     if cancellation_requested():
-        print(_paint("[CANCELLED] Остановка отменена; файлы не удалялись.", _YELLOW), flush=True)
+        print(
+            _paint("[CANCELLED] Остановка отменена; файлы не удалялись.", _YELLOW),
+            flush=True,
+        )
         return False
     if pid <= 0:
         return True
@@ -76,13 +85,18 @@ def _wait_for_process_exit(
     deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
     while True:
         if cancellation_requested():
-            print(_paint("[CANCELLED] Остановка отменена; файлы не удалялись.", _YELLOW), flush=True)
+            print(
+                _paint("[CANCELLED] Остановка отменена; файлы не удалялись.", _YELLOW),
+                flush=True,
+            )
             return False
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
             return False
         try:
-            process.wait(timeout=min(0.25, remaining) if remaining is not None else 0.25)
+            process.wait(
+                timeout=min(0.25, remaining) if remaining is not None else 0.25
+            )
             # Recheck after wait: the marker may have appeared while wait() blocked.
             return not cancellation_requested()
         except psutil.TimeoutExpired:
@@ -104,10 +118,12 @@ def _cleanup_targets(project_dir: Path, failed: list | None = None) -> list[Path
             relative = path.relative_to(root).as_posix()
         except ValueError:
             relative = str(path)
-        discovery_failures.append({
-            "path": relative,
-            "error": f"{type(error).__name__}: {error}",
-        })
+        discovery_failures.append(
+            {
+                "path": relative,
+                "error": f"{type(error).__name__}: {error}",
+            }
+        )
 
     targets: list[Path] = []
     data_dir = root / "storage" / "data"
@@ -130,7 +146,9 @@ def _cleanup_targets(project_dir: Path, failed: list | None = None) -> list[Path
         collected: list[Path] = []
         try:
             if directory.is_symlink():
-                record_failure(directory, OSError("symbolic link directory not followed"))
+                record_failure(
+                    directory, OSError("symbolic link directory not followed")
+                )
                 return collected
         except OSError as exc:
             record_failure(directory, exc)
@@ -180,8 +198,12 @@ def _cleanup_targets(project_dir: Path, failed: list | None = None) -> list[Path
 
 def _path_belongs_to_project(value: str, root: Path) -> bool:
     """Check a path prefix with a directory boundary, not a loose substring."""
-    normalized_root = os.path.normcase(str(root.resolve())).replace("\\", "/").rstrip("/")
-    normalized_value = os.path.normcase(str(value).strip().strip('"')).replace("\\", "/")
+    normalized_root = (
+        os.path.normcase(str(root.resolve())).replace("\\", "/").rstrip("/")
+    )
+    normalized_value = os.path.normcase(str(value).strip().strip('"')).replace(
+        "\\", "/"
+    )
     start = normalized_value.find(normalized_root)
     while start >= 0:
         end = start + len(normalized_root)
@@ -200,7 +222,12 @@ def _terminate_orphaned_project_processes(root: Path, failed: list) -> int:
         for process in processes:
             try:
                 info = process.info
-                name = str(info.get("name") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+                name = (
+                    str(info.get("name") or "")
+                    .replace("\\", "/")
+                    .rsplit("/", 1)[-1]
+                    .lower()
+                )
                 if name not in expected_names:
                     continue
                 exe = str(info.get("exe") or "")
@@ -221,10 +248,12 @@ def _terminate_orphaned_project_processes(root: Path, failed: list) -> int:
                 except psutil.NoSuchProcess:
                     terminated += 1
                 except (psutil.Error, OSError) as exc:
-                    failed.append({
-                        "path": f"process:{pid}",
-                        "error": f"{type(exc).__name__}: {exc}",
-                    })
+                    failed.append(
+                        {
+                            "path": f"process:{pid}",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
                     logger.warning(
                         "Could not terminate orphaned project process | pid=%s | error_type=%s",
                         pid,
@@ -232,15 +261,19 @@ def _terminate_orphaned_project_processes(root: Path, failed: list) -> int:
                     )
             except (psutil.Error, OSError, TypeError, ValueError) as exc:
                 pid = getattr(process, "pid", "unknown")
-                failed.append({
-                    "path": f"process:{pid}",
-                    "error": f"{type(exc).__name__}: {exc}",
-                })
+                failed.append(
+                    {
+                        "path": f"process:{pid}",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
     except psutil.Error as exc:
-        failed.append({
-            "path": "process:enumeration",
-            "error": f"{type(exc).__name__}: {exc}",
-        })
+        failed.append(
+            {
+                "path": "process:enumeration",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        )
         logger.warning(
             "Could not enumerate project child processes | error_type=%s",
             type(exc).__name__,
@@ -265,10 +298,12 @@ def _remove_empty_subdirectories(root: Path, failed: list) -> None:
                 except FileNotFoundError:
                     continue
                 except OSError as exc:
-                    failed.append({
-                        "path": candidate.relative_to(root).as_posix(),
-                        "error": f"{type(exc).__name__}: {exc}",
-                    })
+                    failed.append(
+                        {
+                            "path": candidate.relative_to(root).as_posix(),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
 
 
 def _render_bar(percent: int, width: int = 18) -> str:
@@ -314,10 +349,16 @@ def _shred_and_remove(path: Path, progress_callback=None) -> int:
 def _send_telegram_report(project_dir: Path, report: str) -> bool:
     """Отправляет отчёт напрямую через Bot API, не запуская бота и polling."""
     values = dotenv_values(project_dir / ".env")
-    token = str(os.getenv("CONTROL_BOT_TOKEN") or values.get("CONTROL_BOT_TOKEN") or "").strip()
-    chat_id = str(os.getenv("ADMIN_CHAT_ID") or values.get("ADMIN_CHAT_ID") or "").strip()
+    token = str(
+        os.getenv("CONTROL_BOT_TOKEN") or values.get("CONTROL_BOT_TOKEN") or ""
+    ).strip()
+    chat_id = str(
+        os.getenv("ADMIN_CHAT_ID") or values.get("ADMIN_CHAT_ID") or ""
+    ).strip()
     if not token or not chat_id:
-        logger.error("Telegram report skipped: CONTROL_BOT_TOKEN or ADMIN_CHAT_ID is missing.")
+        logger.error(
+            "Telegram report skipped: CONTROL_BOT_TOKEN or ADMIN_CHAT_ID is missing."
+        )
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = urllib.parse.urlencode(
@@ -329,7 +370,9 @@ def _send_telegram_report(project_dir: Path, report: str) -> bool:
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(request, timeout=10, context=context) as response:
+            with urllib.request.urlopen(
+                request, timeout=10, context=context
+            ) as response:
                 if not 200 <= response.status < 300:
                     logger.warning("Telegram returned HTTP status %s.", response.status)
                 else:
@@ -337,7 +380,10 @@ def _send_telegram_report(project_dir: Path, report: str) -> bool:
                         payload_result = json.loads(response.read().decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
                         payload_result = None
-                    if isinstance(payload_result, dict) and payload_result.get("ok") is True:
+                    if (
+                        isinstance(payload_result, dict)
+                        and payload_result.get("ok") is True
+                    ):
                         return True
                     logger.warning(
                         "Telegram rejected cleanup notification | http_status=%s | description=%s",
@@ -347,7 +393,11 @@ def _send_telegram_report(project_dir: Path, report: str) -> bool:
                         else "invalid API response",
                     )
         except (OSError, urllib.error.URLError, ssl.SSLError):
-            logger.warning("Telegram cleanup notification attempt %s/3 failed.", attempt + 1, exc_info=True)
+            logger.warning(
+                "Telegram cleanup notification attempt %s/3 failed.",
+                attempt + 1,
+                exc_info=True,
+            )
         if attempt < 2:
             time.sleep(2 * (attempt + 1))
     logger.error("Telegram cleanup notification failed after 3 attempts.")
@@ -379,6 +429,7 @@ def cleanup_after_parent_exit(
     shutdown_started = time.perf_counter()
     print("\n☢ NEUROVIA / PROTOCOL ZERO", flush=True)
     print(_paint("[01/04] Остановка Neurovia и Control Manager...", _CYAN), flush=True)
+
     def raise_if_cancelled() -> None:
         if cancel_file is not None and Path(cancel_file).exists():
             raise CleanupCancelled("Cleanup was cancelled by Control Manager.")
@@ -390,8 +441,12 @@ def cleanup_after_parent_exit(
         if cancel_file is not None and Path(cancel_file).exists():
             raise CleanupCancelled("Cleanup was cancelled by Control Manager.")
         raise TimeoutError("Control Manager did not exit; cleanup was not started.")
-    if main_pid and main_pid != parent_pid and not _wait_for_process_exit(
-        main_pid, timeout=wait_timeout, cancel_file=cancel_file
+    if (
+        main_pid
+        and main_pid != parent_pid
+        and not _wait_for_process_exit(
+            main_pid, timeout=wait_timeout, cancel_file=cancel_file
+        )
     ):
         if cancel_file is not None and Path(cancel_file).exists():
             raise CleanupCancelled("Cleanup was cancelled by Control Manager.")
@@ -457,6 +512,7 @@ def cleanup_after_parent_exit(
             raise_if_cancelled()
             relative = path.relative_to(root).as_posix()
             try:
+
                 def on_chunk(written: int, _size: int, *, name=relative):
                     report_progress(f"Удаление {Path(name).name}", written)
 
@@ -478,18 +534,22 @@ def cleanup_after_parent_exit(
             except OSError as exc:
                 pending.append((path, exc))
             except Exception as exc:
-                failed.append({
-                    "path": relative,
-                    "error": f"{type(exc).__name__}: {exc}",
-                })
+                failed.append(
+                    {
+                        "path": relative,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
                 logger.exception("Failed to process cleanup target: %s", relative)
         retry_queue = [path for path, _error in pending]
         if pass_number + 1 == max_passes:
             for path, error in pending:
-                failed.append({
-                    "path": path.relative_to(root).as_posix(),
-                    "error": f"{type(error).__name__}: {error}",
-                })
+                failed.append(
+                    {
+                        "path": path.relative_to(root).as_posix(),
+                        "error": f"{type(error).__name__}: {error}",
+                    }
+                )
                 logger.warning(
                     "Cleanup target remained unavailable after %s passes | path=%s",
                     max_passes,
@@ -515,10 +575,12 @@ def cleanup_after_parent_exit(
     except Exception as exc:
         if log_handler is not None:
             log_handler.close()
-        failed.append({
-            "path": "logs/panic_cleanup.log",
-            "error": f"{type(exc).__name__}: {exc}",
-        })
+        failed.append(
+            {
+                "path": "logs/panic_cleanup.log",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        )
         logger.error(
             "Could not create fresh cleanup log | error_type=%s",
             type(exc).__name__,
@@ -551,9 +613,7 @@ def cleanup_after_parent_exit(
         "deletion": deletion_seconds,
     }
     final_percent = (
-        100
-        if success
-        else min(99, int(completed_units * 100 / total_units))
+        100 if success else min(99, int(completed_units * 100 / total_units))
     )
     _console_progress(
         final_percent,
@@ -583,8 +643,12 @@ def _format_size(size_bytes: int) -> str:
 def _database_result(label: str, filename: str, removed: list, failed: list) -> str:
     prefix = f"storage/data/{filename}"
     removed_items = [item for item in removed if str(item["path"]).startswith(prefix)]
-    failed_items = [item for item in failed if str(item["path"]).replace("\\", "/").endswith(filename)
-                    or f"{prefix}-" in str(item["path"]).replace("\\", "/")]
+    failed_items = [
+        item
+        for item in failed
+        if str(item["path"]).replace("\\", "/").endswith(filename)
+        or f"{prefix}-" in str(item["path"]).replace("\\", "/")
+    ]
     removed_bytes = sum(item["size_bytes"] for item in removed_items)
     if failed_items:
         state = "частично обработана" if removed_items else "не удалена"
@@ -649,7 +713,9 @@ def _format_telegram_report(result: dict) -> str:
         _database_result("Основная БД", "neurovia.sqlite3", removed, failed),
         _database_result("Музыкальный кэш", "music_cache.sqlite3", removed, failed),
         "<b>Архивы и временные файлы</b>",
-        _category_result("Архив ежедневных отчётов", "storage/reports/", removed, failed),
+        _category_result(
+            "Архив ежедневных отчётов", "storage/reports/", removed, failed
+        ),
         _category_result("Временные медиафайлы", "temp/", removed, failed),
         _category_result("Журналы", "logs/", removed, failed),
         "",
@@ -660,14 +726,16 @@ def _format_telegram_report(result: dict) -> str:
     ]
     timings = result.get("timings", {})
     if timings:
-        lines.extend([
-            "",
-            "<b>Время выполнения</b>",
-            f"• Остановка процессов: <code>{timings.get('shutdown', 0):.2f} сек.</code>",
-            f"• Проверка ресурсов: <code>{timings.get('resource_check', 0):.2f} сек.</code>",
-            f"• Удаление файлов: <code>{timings.get('deletion', 0):.2f} сек.</code>",
-            f"• Всего: <code>{result.get('total_seconds', 0):.2f} сек.</code>",
-        ])
+        lines.extend(
+            [
+                "",
+                "<b>Время выполнения</b>",
+                f"• Остановка процессов: <code>{timings.get('shutdown', 0):.2f} сек.</code>",
+                f"• Проверка ресурсов: <code>{timings.get('resource_check', 0):.2f} сек.</code>",
+                f"• Удаление файлов: <code>{timings.get('deletion', 0):.2f} сек.</code>",
+                f"• Всего: <code>{result.get('total_seconds', 0):.2f} сек.</code>",
+            ]
+        )
     if failed:
         lines.extend(["", "<b>Не удалось обработать</b>"])
         for item in failed[:6]:
@@ -679,18 +747,18 @@ def _format_telegram_report(result: dict) -> str:
     fresh_log = result.get("fresh_log")
     lines.append("")
     if fresh_log:
-        lines.append(
-            f"📝 Подробный журнал: <code>{html.escape(str(fresh_log))}</code>"
-        )
+        lines.append(f"📝 Подробный журнал: <code>{html.escape(str(fresh_log))}</code>")
     else:
         lines.append("⚠️ Локальный журнал создать не удалось.")
-    lines.extend([
-        "",
-        "Основной бот и Control Manager оставлены остановленными.",
-        "Системные переменные окружения, резервные копии и внешние хранилища не затрагиваются.",
-        "Перезапись файлов — best effort: SSD, snapshots и резервные копии могут сохранять остаточные копии.",
-        "Если ключи были раскрыты, отзови их у соответствующих провайдеров: удаление файла не аннулирует ключи.",
-    ])
+    lines.extend(
+        [
+            "",
+            "Основной бот и Control Manager оставлены остановленными.",
+            "Системные переменные окружения, резервные копии и внешние хранилища не затрагиваются.",
+            "Перезапись файлов — best effort: SSD, snapshots и резервные копии могут сохранять остаточные копии.",
+            "Если ключи были раскрыты, отзови их у соответствующих провайдеров: удаление файла не аннулирует ключи.",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -730,7 +798,10 @@ def main() -> int:
                 args.cancel_file.unlink(missing_ok=True)
             except OSError:
                 logger.warning("Could not remove cleanup cancellation marker.")
-        print(_paint("[CANCELLED] Очистка отменена. Данные сохранены.", _YELLOW), flush=True)
+        print(
+            _paint("[CANCELLED] Очистка отменена. Данные сохранены.", _YELLOW),
+            flush=True,
+        )
         _pause_console()
         return 2
     except Exception as exc:
@@ -760,13 +831,17 @@ def main() -> int:
             f"Тип ошибки: <code>{html.escape(type(exc).__name__)}</code>",
         ]
         if fresh_log is not None:
-            failure_lines.append("Детали сохранены: <code>logs/panic_cleanup.log</code>.")
+            failure_lines.append(
+                "Детали сохранены: <code>logs/panic_cleanup.log</code>."
+            )
         else:
             failure_lines.append("Локальный журнал создать не удалось.")
-        failure_lines.extend([
-            "",
-            "Операция могла успеть удалить часть файлов. Не запускай Neurovia до проверки.",
-        ])
+        failure_lines.extend(
+            [
+                "",
+                "Операция могла успеть удалить часть файлов. Не запускай Neurovia до проверки.",
+            ]
+        )
         failure_report = "\n".join(failure_lines)
         sent = _send_telegram_report(root, failure_report)
         logger.error("Failure notification sent=%s", sent)
@@ -794,19 +869,41 @@ def main() -> int:
     )
     notification_status = "ОТПРАВЛЕНО" if sent else "НЕ ОТПРАВЛЕНО"
     notification_color = _GREEN if sent else _YELLOW
-    print(_paint(f"[OK] Уведомление Telegram: {notification_status} ({notification_seconds:.2f} сек.)" if sent else f"[WARN] Уведомление Telegram: {notification_status} ({notification_seconds:.2f} сек.)", notification_color), flush=True)
+    print(
+        _paint(
+            f"[OK] Уведомление Telegram: {notification_status} ({notification_seconds:.2f} сек.)"
+            if sent
+            else f"[WARN] Уведомление Telegram: {notification_status} ({notification_seconds:.2f} сек.)",
+            notification_color,
+        ),
+        flush=True,
+    )
     timings = result.get("timings", {})
-    print(_paint(
-        "Время этапов: "
-        f"остановка {timings.get('shutdown', 0):.2f} сек. · "
-        f"ресурсы {timings.get('resource_check', 0):.2f} сек. · "
-        f"удаление {timings.get('deletion', 0):.2f} сек. · "
-        f"Telegram {notification_seconds:.2f} сек.",
-        _GRAY,
-    ), flush=True)
+    print(
+        _paint(
+            "Время этапов: "
+            f"остановка {timings.get('shutdown', 0):.2f} сек. · "
+            f"ресурсы {timings.get('resource_check', 0):.2f} сек. · "
+            f"удаление {timings.get('deletion', 0):.2f} сек. · "
+            f"Telegram {notification_seconds:.2f} сек.",
+            _GRAY,
+        ),
+        flush=True,
+    )
     print(_paint(f"ОБЩЕЕ ВРЕМЯ: {total_seconds:.2f} сек.", _BOLD), flush=True)
-    print(_paint(f"Новый журнал: {root / 'logs' / 'panic_cleanup.log'}", _GRAY), flush=True)
-    print(_paint("✔ PROTOCOL ZERO COMPLETE" if result["success"] and sent else "⚠ PROTOCOL ZERO FINISHED WITH WARNINGS", _GREEN if result["success"] and sent else _YELLOW), flush=True)
+    print(
+        _paint(f"Новый журнал: {root / 'logs' / 'panic_cleanup.log'}", _GRAY),
+        flush=True,
+    )
+    print(
+        _paint(
+            "✔ PROTOCOL ZERO COMPLETE"
+            if result["success"] and sent
+            else "⚠ PROTOCOL ZERO FINISHED WITH WARNINGS",
+            _GREEN if result["success"] and sent else _YELLOW,
+        ),
+        flush=True,
+    )
     _pause_console()
     return 0 if result["success"] and sent else 1
 

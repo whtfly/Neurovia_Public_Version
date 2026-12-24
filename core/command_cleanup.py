@@ -74,12 +74,9 @@ class CommandMessageCleaner:
             try:
                 member = self.bot.get_chat_member(chat_id, self._get_bot_id())
                 status = getattr(member, "status", None)
-                can_delete = (
-                    status == "creator"
-                    or (
-                        status == "administrator"
-                        and bool(getattr(member, "can_delete_messages", False))
-                    )
+                can_delete = status == "creator" or (
+                    status == "administrator"
+                    and bool(getattr(member, "can_delete_messages", False))
                 )
             except ApiTelegramException as exc:
                 logger.debug(

@@ -88,9 +88,8 @@ class SQLiteUserStore:
         if not isinstance(user, dict):
             raise TypeError("Запись пользователя должна быть словарём.")
 
-        if (
-            not isinstance(user.get("first_seen"), str)
-            or not isinstance(user.get("last_seen"), str)
+        if not isinstance(user.get("first_seen"), str) or not isinstance(
+            user.get("last_seen"), str
         ):
             raise ValueError("Даты пользователя должны быть строками.")
 
@@ -112,10 +111,7 @@ class SQLiteUserStore:
                 ORDER BY user_id
                 """
             ).fetchall()
-        return {
-            row["user_id"]: self._row_to_user(row)
-            for row in rows
-        }
+        return {row["user_id"]: self._row_to_user(row) for row in rows}
 
     def get(self, user_id: int | str) -> UserStats | None:
         """Возвращает статистику пользователя или None, если запись отсутствует."""

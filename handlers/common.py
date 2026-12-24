@@ -1,17 +1,25 @@
 """Shared Telegram handler utilities for logging, delivery, and request flow."""
 
-import json
+import inspect
 import logging
 import math
 import threading
 import time
 
-from core.request_context import get_request_started_at, start_context_thread
+from core.request_context import (
+    defer_until_after_handler,
+    get_request_started_at,
+    start_context_thread,
+)
 from core.time_utils import format_tg_datetime
 from handlers.keyboards import build_main_keyboard
 from presentation import MessageRenderer
 from presentation.telegram_delivery import TelegramDeliveryError
-from services.runtime_metrics import get_runtime_metrics, reset_current_user, set_current_user
+from services.runtime_metrics import (
+    get_runtime_metrics,
+    reset_current_user,
+    set_current_user,
+)
 from services.groq_usage import GroqQuotaExceeded
 
 
@@ -59,7 +67,9 @@ def send_quota_notice(
                 "по-прежнему работают."
             )
         elif exc.retry_after is None:
-            text = "Распознавание голосовых временно ограничено. Попробуй немного позже."
+            text = (
+                "Распознавание голосовых временно ограничено. Попробуй немного позже."
+            )
         else:
             seconds = max(1, math.ceil(exc.retry_after))
             text = f"Распознавание голосовых временно ограничено. Попробуй через {seconds} сек."
@@ -84,10 +94,7 @@ def send_quota_notice(
         text = "Нейросеть временно перегружена. Попробуй ещё раз немного позже."
     else:
         seconds = max(1, math.ceil(exc.retry_after))
-        text = (
-            "Нейросеть временно перегружена. Попробуй ещё раз через "
-            f"{seconds} сек."
-        )
+        text = f"Нейросеть временно перегружена. Попробуй ещё раз через {seconds} сек."
     try:
         bot.send_message(chat_id, text)
     except Exception:
@@ -106,10 +113,7 @@ def get_message_actor_id(message) -> int | None:
     user = getattr(message, "from_user", None)
     actor_id = getattr(user, "id", None)
     username = str(getattr(user, "username", "") or "").casefold()
-    if (
-        actor_id == ANONYMOUS_GROUP_BOT_ID
-        or username == ANONYMOUS_GROUP_BOT_USERNAME
-    ):
+    if actor_id == ANONYMOUS_GROUP_BOT_ID or username == ANONYMOUS_GROUP_BOT_USERNAME:
         return None
     if not isinstance(actor_id, int) or isinstance(actor_id, bool) or actor_id <= 0:
         return None
@@ -159,14 +163,10 @@ def format_delay(seconds: int) -> str:
         parts.append(f"{hours} {_plural(hours, ('час', 'часа', 'часов'))}")
 
     if minutes:
-        parts.append(
-            f"{minutes} {_plural(minutes, ('минута', 'минуты', 'минут'))}"
-        )
+        parts.append(f"{minutes} {_plural(minutes, ('минута', 'минуты', 'минут'))}")
 
     if seconds or not parts:
-        parts.append(
-            f"{seconds} {_plural(seconds, ('секунда', 'секунды', 'секунд'))}"
-        )
+        parts.append(f"{seconds} {_plural(seconds, ('секунда', 'секунды', 'секунд'))}")
 
     return " ".join(parts)
 
@@ -188,7 +188,11 @@ def send_request_guard_notice(bot, chat_id: int, decision, *, category: str) -> 
             "overall": "всех запросов к Neurovia",
         }
         limit = getattr(decision, "limit_value", None)
-        label = "всех запросов к Neurovia" if decision.reason == "global_rate_limit" else labels.get(category, "запросов")
+        label = (
+            "всех запросов к Neurovia"
+            if decision.reason == "global_rate_limit"
+            else labels.get(category, "запросов")
+        )
         retry_after = getattr(decision, "retry_after", 0.0) or 0.0
         text = (
             "ЛИМИТ ЗАПРОСОВ ИСЧЕРПАН\n\n"
@@ -202,7 +206,10 @@ def send_request_guard_notice(bot, chat_id: int, decision, *, category: str) -> 
             "Сейчас Neurovia обрабатывает максимально допустимое количество запросов.\n"
             f"Попробуй снова через {format_delay(retry_after)}."
         )
-    bot.send_message(chat_id, text)
+    defer_until_after_handler(
+        lambda: bot.send_message(chat_id, text),
+        preserve_on_rejection=True,
+    )
 
 
 def log_incoming(
@@ -211,7 +218,7 @@ def log_incoming(
     *,
     message_content_override=_UNSET_MESSAGE_CONTENT,
 ) -> str:
-    """Формирует событие с метаданными и содержимым входящего сообщения."""
+    """Формирует событие входящего сообщения без записи пользовательского содержимого."""
     actor_id = get_message_actor_id(message)
     if actor_id is not None:
         try:
@@ -223,19 +230,6 @@ def log_incoming(
 
     chat = getattr(message, "chat", None)
     chat_id = getattr(chat, "id", "unknown")
-
-    # repr() сохраняет полный текст и экранирует переносы строк в одной записи.
-    if message_content_override is not _UNSET_MESSAGE_CONTENT:
-        message_content = message_content_override
-    else:
-        message_content = getattr(message, "text", None)
-        if message_content is None:
-            message_content = getattr(message, "caption", None)
-        if message_content is None and getattr(message, "sticker", None):
-            message_content = getattr(message.sticker, "emoji", None)
-
-    if message_content == "":
-        message_content = None
 
     telegram_message_id = getattr(message, "message_id", None)
     message_timestamp = getattr(message, "date", None)
@@ -271,12 +265,6 @@ def log_incoming(
     ]
     if normalized_media_type not in _MESSAGE_TYPE_ALIASES:
         fields.append(f"action={media_type}")
-    text_field = (
-        f"text={json.dumps(message_content, ensure_ascii=False)}"
-        if message_content is not None
-        else "text=-"
-    )
-    fields.append(text_field)
     if delay > 5:
         fields.extend((f"delayed_by={delay}s", f"telegram_time={real_time}"))
 
@@ -291,7 +279,9 @@ def record_user_callback(call) -> None:
     try:
         get_runtime_metrics().record_user_request(actor_id)
     except Exception:
-        logger.exception("Не удалось сохранить действие пользователя через inline-кнопку.")
+        logger.exception(
+            "Не удалось сохранить действие пользователя через inline-кнопку."
+        )
 
 
 def _typing_worker(
@@ -324,6 +314,7 @@ def _start_typing_worker(bot, chat_id: int, stop_event: threading.Event):
         return None
 
     def run_worker() -> None:
+        """Run a bounded background task and report unexpected worker failures."""
         try:
             _typing_worker(bot, chat_id, stop_event)
         finally:
@@ -356,9 +347,7 @@ class TypingStatus:
 
     def __enter__(self):
         try:
-            self.thread = _start_typing_worker(
-                self.bot, self.chat_id, self.stop_event
-            )
+            self.thread = _start_typing_worker(self.bot, self.chat_id, self.stop_event)
         except Exception:
             # A status indicator is best-effort; it must not prevent media
             # download, transcription, or AI processing from continuing.
@@ -413,20 +402,41 @@ def process_ai_message(
     guard_checked: bool = False,
     guard_decision=None,
     routing_context: str | None = None,
+    admission_context=None,
+    cancel_event=None,
 ) -> None:
     """Generate and deliver one AI response while enforcing per-user limits."""
     request_started = get_request_started_at() or time.perf_counter()
     guard_user_id = (
         actor_id
-        if isinstance(actor_id, int)
-        and not isinstance(actor_id, bool)
-        and actor_id > 0
+        if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0
         else abs(chat_id)
     )
     guard_acquired = False
-    guard_category = request_type if request_type in {"text", "voice", "photo", "music", "sticker", "artist_top10"} else "text"
-    owns_guard_reservation = not guard_checked
-    if guard_checked:
+    guard_category = (
+        request_type
+        if request_type
+        in {"text", "voice", "photo", "music", "sticker", "artist_top10"}
+        else "text"
+    )
+    owns_guard_reservation = not guard_checked and admission_context is None
+    if admission_context is not None and request_guard is not None:
+        if admission_context.concurrency_reserved and admission_context.guard_decision:
+            guard_decision = admission_context.guard_decision
+        elif guard_checked:
+            guard_decision = guard_decision
+        else:
+            guard_decision = admission_context.acquire_category(
+                request_guard,
+                category=guard_category,
+                content_length=len(user_text or ""),
+                reserve_concurrency=True,
+                defer_limit_warning=guard_category
+                in {"text", "voice", "photo", "sticker"},
+            )
+        guard_acquired = bool(guard_decision and guard_decision.allowed)
+        owns_guard_reservation = False
+    elif guard_checked:
         guard_acquired = bool(guard_decision and guard_decision.allowed)
     elif request_guard is not None:
         guard_decision = request_guard.try_acquire(
@@ -439,9 +449,13 @@ def process_ai_message(
         if not guard_decision.allowed:
             logger.warning(
                 "Запрос отклонён RequestGuard. Чат: %s, пользователь: %s, причина: %s.",
-                chat_id, guard_user_id, guard_decision.reason,
+                chat_id,
+                guard_user_id,
+                guard_decision.reason,
             )
-            send_request_guard_notice(bot, chat_id, guard_decision, category=guard_category)
+            send_request_guard_notice(
+                bot, chat_id, guard_decision, category=guard_category
+            )
             return
         guard_acquired = True
 
@@ -461,6 +475,9 @@ def process_ai_message(
         user_context_token = set_current_user(actor_id)
         if owns_typing_status:
             typing_thread = _start_typing_worker(bot, chat_id, stop_event)
+        if cancel_event is not None and cancel_event.is_set():
+            status = "cancelled_shutdown"
+            return
         result = ai_service.generate(
             user_text=user_text,
             chat_id=chat_id,
@@ -471,6 +488,9 @@ def process_ai_message(
             request_type=request_type,
             routing_context=routing_context,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            status = "cancelled_shutdown"
+            return
         if result.action == "music_search":
             if on_music_search is None:
                 if guard_acquired and request_guard is not None:
@@ -486,8 +506,19 @@ def process_ai_message(
                 # The classifier has identified a music request. Move this
                 # message's unique admission from text to music atomically;
                 # do not charge it to both categories.
-                music_decision = request_guard.reclassify_request(
-                    guard_user_id, guard_decision.request_id, category="music", chat_id=chat_id
+                music_decision = (
+                    admission_context.reclassify(
+                        request_guard,
+                        target_category="music",
+                        content_length=len(user_text or ""),
+                    )
+                    if admission_context is not None
+                    else request_guard.reclassify_request(
+                        guard_user_id,
+                        guard_decision.request_id,
+                        category="music",
+                        chat_id=chat_id,
+                    )
                 )
                 if not music_decision.allowed:
                     if owns_guard_reservation:
@@ -502,16 +533,47 @@ def process_ai_message(
                 # handler releases the concurrency reservation on every early
                 # exit or hands it to its worker.
                 guard_acquired = False
+                music_kwargs = {
+                    "actor_id": actor_id,
+                    "guard_checked": True,
+                }
+                try:
+                    parameters = inspect.signature(on_music_search).parameters
+                    accepts_arbitrary_keywords = any(
+                        parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters.values()
+                    )
+                    signature_known = True
+                except (TypeError, ValueError):
+                    parameters = {}
+                    accepts_arbitrary_keywords = False
+                    signature_known = False
+
+                if admission_context is not None:
+                    accepts_context = accepts_arbitrary_keywords or (
+                        "admission_context" in parameters
+                    )
+                    if accepts_context:
+                        music_kwargs["admission_context"] = admission_context
+                    else:
+                        # Legacy adapters must not release a reservation still
+                        # owned by AdmissionContext; the enclosing handler does.
+                        music_kwargs["guard_checked"] = False
+
+                if signature_known and not accepts_arbitrary_keywords:
+                    music_kwargs = {
+                        name: value
+                        for name, value in music_kwargs.items()
+                        if name in parameters
+                    }
                 on_music_search(
                     chat_id,
                     result.query or user_text,
-                    # Keep the actual Telegram identity (possibly None);
-                    # execute_music_search uses the chat fallback only for
-                    # RequestGuard, not as a synthetic session owner.
-                    actor_id=actor_id,
-                    guard_checked=True,
+                    **music_kwargs,
                 )
-                if music_decision.limit_warning:
+                if admission_context is not None:
+                    admission_context.flush_deferred_warning(request_guard)
+                elif music_decision.limit_warning:
                     request_guard.notify_limit_warning(guard_user_id, music_decision)
                 status = "music_search_started"
             else:
@@ -540,10 +602,12 @@ def process_ai_message(
 
         sent_messages = _send_ai_text(bot, chat_id, result.text, result.role)
         latency_ms = round((time.perf_counter() - request_started) * 1000)
-        sent_ids = ",".join(
-            str(getattr(sent, "message_id", "unknown"))
-            for sent in sent_messages
-        ) or "-"
+        sent_ids = (
+            ",".join(
+                str(getattr(sent, "message_id", "unknown")) for sent in sent_messages
+            )
+            or "-"
+        )
         logged_user_id = (
             actor_id
             if isinstance(actor_id, int)
@@ -552,18 +616,24 @@ def process_ai_message(
             else "unknown"
         )
         user_logger.info(
-            "OUT | chat=%s | user_id=%s | role=%s | msg=%s | parts=%s | latency_ms=%s | text=%s",
+            "OUT | chat=%s | user_id=%s | role=%s | msg=%s | parts=%s | latency_ms=%s",
             chat_id,
             logged_user_id,
             result.role or "unknown",
             sent_ids,
             len(sent_messages),
             latency_ms,
-            json.dumps(result.text, ensure_ascii=False),
         )
 
         status = "success"
-        if guard_acquired and request_guard is not None and guard_decision.limit_warning:
+        if admission_context is not None and request_guard is not None:
+            admission_context.flush_deferred_warning(request_guard)
+            admission_context.release(request_guard)
+        elif (
+            guard_acquired
+            and request_guard is not None
+            and guard_decision.limit_warning
+        ):
             request_guard.notify_limit_warning(guard_user_id, guard_decision)
 
     except TelegramDeliveryError:
@@ -582,7 +652,11 @@ def process_ai_message(
         user_logger.error(
             "ERROR | chat=%s | user_id=%s | reason=ai_quota_exceeded",
             chat_id,
-            actor_id if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0 else "unknown",
+            actor_id
+            if isinstance(actor_id, int)
+            and not isinstance(actor_id, bool)
+            and actor_id > 0
+            else "unknown",
         )
         try:
             send_quota_notice(bot, chat_id, exc, actor_id=actor_id)
@@ -594,7 +668,11 @@ def process_ai_message(
         user_logger.error(
             "ERROR | chat=%s | user_id=%s | reason=ai_processing_failed",
             chat_id,
-            actor_id if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0 else "unknown",
+            actor_id
+            if isinstance(actor_id, int)
+            and not isinstance(actor_id, bool)
+            and actor_id > 0
+            else "unknown",
         )
         try:
             bot.send_message(
@@ -607,6 +685,8 @@ def process_ai_message(
     finally:
         if guard_acquired and request_guard is not None and owns_guard_reservation:
             request_guard.release(guard_user_id)
+        if admission_context is not None:
+            admission_context.release(request_guard)
         if owns_typing_status:
             stop_event.set()
             if typing_thread is not None:

@@ -1,63 +1,38 @@
 """Регистрация пользовательских Telegram-обработчиков Neurovia."""
 
-import re
+import inspect
+import logging
+import math
+import threading
 import time
 
-import config
-
 from core.maintenance import get_maintenance_state
+from security.admission import (
+    is_allowed_silent_admin_command,
+    is_allowed_silent_callback,
+)
+
 from handlers.admin_handlers import register_admin_handlers
 from handlers.media_handlers import register_media_handlers
 from handlers.message_handlers import register_message_handlers
-from handlers.music_handlers import register_music_handlers
-from handlers.popular_handlers import register_popular_handlers
+from music.presentation.telegram.popular_handlers import register_popular_handlers
 from handlers.user_handlers import register_user_handlers
-from presentation.telegram_delivery import safe_answer_callback_query
-from security.admin.command_registry import COMMANDS
-from services.artist_popular_service import ArtistPopularTracksService
+from music.infrastructure.task_queue import MusicTaskQueue
+from music.infrastructure.providers.artist_popular_catalog import (
+    ArtistPopularTracksService,
+)
 from services.mode_manager import ModeManager
 
-
-def _is_silent_chat(chat_id: int | None) -> bool:
-    """Проверяет, нужно ли игнорировать входящие апдейты из этого чата."""
-    return chat_id is not None and chat_id in config.SILENT_CHAT_IDS
+logger = logging.getLogger(__name__)
 
 
-_ADMIN_COMMAND_NAMES = frozenset(command.name.casefold() for command in COMMANDS)
-_QUICK_ADMIN_COMMAND_RE = re.compile(r"^/(?:user|unblock)_\d+(?:@[A-Za-z0-9_]+)?(?:\s|$)", re.IGNORECASE)
-_ADMIN_COMMAND_RE = re.compile(r"^/([A-Za-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s|$)")
+def register_music_handlers(*args, **kwargs):
+    """Load the music presentation adapter lazily to avoid package cycles."""
+    from music.presentation.telegram.music_handlers import (
+        register_music_handlers as register,
+    )
 
-
-def is_allowed_silent_admin_command(message) -> bool:
-    """Разрешает в Silent Chat только команды каталога от ID администраторов."""
-    actor_id = getattr(getattr(message, "from_user", None), "id", None)
-    if not isinstance(actor_id, int) or isinstance(actor_id, bool):
-        return False
-    if actor_id not in config.ADMIN_IDS:
-        return False
-
-    text = getattr(message, "text", None)
-    if not isinstance(text, str):
-        return False
-    if _QUICK_ADMIN_COMMAND_RE.match(text):
-        return True
-
-    match = _ADMIN_COMMAND_RE.match(text)
-    return bool(match and match.group(1).casefold() in _ADMIN_COMMAND_NAMES)
-
-
-def is_allowed_silent_callback(call) -> bool:
-    """Разрешает callback админских интерфейсов; проверка прав остаётся в хендлерах."""
-    data = str(getattr(call, "data", "") or "")
-    return data.startswith(("nvadmin:", "nvmod:"))
-
-
-def _is_silent_chat_callback(call) -> bool:
-    """Проверяет, блокируется ли callback фильтром Silent Chat."""
-    message = getattr(call, "message", None)
-    chat = getattr(message, "chat", None)
-    chat_id = getattr(chat, "id", None)
-    return _is_silent_chat(chat_id) and not is_allowed_silent_callback(call)
+    return register(*args, **kwargs)
 
 
 def register_handlers(
@@ -69,67 +44,27 @@ def register_handlers(
     user_repository,
     request_guard=None,
     moderation_repository=None,
-    terminal_console=None,
     subscription_handlers=None,
+    *,
+    admission_pipeline,
 ):
     """Подключает музыкальные, мультимедийные и пользовательские обработчики."""
     music_pending = ModeManager(ttl_seconds=30 * 60)
 
-    def should_block_message(message) -> bool:
-        if get_maintenance_state()["enabled"]:
-            return True
-        chat_id = getattr(getattr(message, "chat", None), "id", None)
-        return _is_silent_chat(chat_id) and not is_allowed_silent_admin_command(message)
+    if admission_pipeline is None:
+        raise ValueError("admission_pipeline must be configured before handler registration")
 
-    @bot.message_handler(
-        func=should_block_message,
-        content_types=[
-            "text", "audio", "document", "photo", "sticker", "video", "voice",
-            "animation", "video_note", "contact", "location", "venue", "poll",
-            "dice", "new_chat_members", "left_chat_member", "new_chat_title",
-            "new_chat_photo", "delete_chat_photo", "group_chat_created",
-            "supergroup_chat_created", "channel_chat_created", "migrate_to_chat_id",
-            "migrate_from_chat_id", "pinned_message", "web_app_data",
-        ],
-    )
-    def incoming_message_gate(message):
-        if get_maintenance_state()["enabled"]:
-            bot.reply_to(
-                message,
-                "🛠 Ведутся плановые технические работы. Скоро вернёмся!",
-            )
-
-    def should_block_callback(call) -> bool:
-        if get_maintenance_state()["enabled"]:
-            return True
-        return _is_silent_chat_callback(call)
-
-    @bot.callback_query_handler(func=should_block_callback)
-    def incoming_callback_gate(call):
-        if get_maintenance_state()["enabled"]:
-            safe_answer_callback_query(
-                bot,
-                call.id,
-                "🛠 Neurovia временно на техническом обслуживании.",
-            )
-        else:
-            safe_answer_callback_query(
-                bot,
-                call.id,
-                "Действие недоступно в этом чате.",
-            )
-
-    # Регистрируем общий фильтр обслуживания и Silent Chat до функциональных обработчиков.
     register_admin_handlers(
         bot,
         groq_client=groq_client,
-        terminal_console=terminal_console,
         moderation_repository=moderation_repository,
     )
 
     shutdown_popular_search = None
+    subscription_service = getattr(subscription_handlers, "service", None)
 
     def cancel_popular_search(*, chat_id: int, actor_id: int | None = None) -> None:
+        """Invalidate Top-10 results for the requested chat and actor."""
         # Музыкальные и пользовательские обработчики используют общую отложенную
         # ссылку: регистрация Top-10 зависит от execute_music_search из музыкального модуля.
         if shutdown_popular_search is not None:
@@ -147,6 +82,7 @@ def register_handlers(
         music_pending,
         request_guard=request_guard,
         cancel_popular_search=cancel_popular_search,
+        task_queue_factory=lambda: MusicTaskQueue(max_workers=4, max_pending=100),
     )
 
     start_handler = register_user_handlers(
@@ -171,13 +107,13 @@ def register_handlers(
         ),
         request_guard=request_guard,
         music_pending=music_pending,
+        task_queue_factory=lambda **options: MusicTaskQueue(**options),
     )
 
-    register_media_handlers(
+    shutdown_media_workers = register_media_handlers(
         bot,
         ai_service,
         groq_client,
-        music_service,
         on_music_search=execute_music_search,
         cancel_music_search=cancel_music_search,
         request_guard=request_guard,
@@ -194,6 +130,44 @@ def register_handlers(
         request_guard=request_guard,
     )
 
+    shutdown_begin_errors = []
+    legacy_shutdown_results = {}
+    shutdown_timeout = 5.0
+
+    def callback_shutdown_method(callback, name: str):
+        """Return only explicitly attached callback lifecycle methods."""
+        namespace = getattr(callback, "__dict__", None)
+        method = namespace.get(name) if isinstance(namespace, dict) else None
+        return method if callable(method) else None
+
+    def service_shutdown_method(service, name: str):
+        """Avoid treating dynamically fabricated Mock attributes as real APIs."""
+        method = getattr(type(service), name, None)
+        return getattr(service, name) if callable(method) else None
+
+    def invoke_legacy_shutdown(callback, **kwargs):
+        """Pass only lifecycle keywords supported by a legacy callback."""
+        try:
+            parameters = inspect.signature(callback).parameters
+        except (TypeError, ValueError):
+            return callback(**kwargs)
+        if any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        ):
+            return callback(**kwargs)
+        supported = {
+            name: value
+            for name, value in kwargs.items()
+            if name in parameters
+            and parameters[name].kind
+            in {
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            }
+        }
+        return callback(**supported)
+
     def cancel_all_music_searches(
         chat_id: int | None = None,
         *,
@@ -201,48 +175,224 @@ def register_handlers(
         shutdown: bool = False,
         wait_timeout: float = 5.0,
     ) -> bool | None:
-        music_workers_stopped = None
-        shutdown_deadline = time.monotonic() + max(0.0, wait_timeout)
-        popular_begin_error = None
-        if shutdown:
-            # Сначала инвалидируем поколения Top-10 и прекращаем новые запросы к источникам,
-            # затем ожидаем завершения потенциально долгих загрузок музыки.
-            try:
-                shutdown_popular_search(wait_timeout=0.0)
-            except Exception as exc:
-                popular_begin_error = exc
-
+        """Cancel scoped music work or run the explicit two-phase shutdown."""
+        if (
+            isinstance(wait_timeout, bool)
+            or not isinstance(wait_timeout, (int, float))
+        ):
+            raise ValueError("wait_timeout must be finite and non-negative")
         try:
-            music_workers_stopped = cancel_music_search(
-                chat_id,
-                actor_id=actor_id,
-                shutdown=shutdown,
-                wait_timeout=wait_timeout,
-            )
-        finally:
-            if shutdown:
-                popular_workers_stopped = shutdown_popular_search(
-                    wait_timeout=max(0.0, shutdown_deadline - time.monotonic())
-                )
-            elif chat_id is not None:
-                shutdown_popular_search(
-                    chat_id=chat_id,
-                    actor_id=actor_id,
-                )
-                popular_workers_stopped = None
-            else:
-                # Техническое обслуживание приостанавливает новые операции, но приложение
-                # остаётся запущенным. Инвалидируем текущие результаты Top-10,
-                # не отключая сервис фоновых задач навсегда.
-                shutdown_popular_search(cancel_all=True)
-                popular_workers_stopped = None
+            timeout = float(wait_timeout)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(
+                "wait_timeout must be finite and non-negative"
+            ) from exc
+        if (
+            not math.isfinite(timeout)
+            or timeout < 0
+            or timeout > threading.TIMEOUT_MAX
+        ):
+            raise ValueError("wait_timeout must be finite and non-negative")
 
-        if popular_begin_error is not None:
-            raise popular_begin_error
         if shutdown:
-            return music_workers_stopped is True and popular_workers_stopped is True
+            nonlocal shutdown_timeout
+            shutdown_timeout = timeout
+            begin_background_shutdown()
+            return wait_background_shutdown(timeout)
+
+        if chat_id is not None:
+            cancel_music_search(chat_id, actor_id=actor_id)
+            shutdown_popular_search(chat_id=chat_id, actor_id=actor_id)
+        else:
+            cancel_music_search(None, actor_id=actor_id)
+            # Maintenance invalidates Top-10 state without stopping the queue.
+            shutdown_popular_search(cancel_all=True)
         return None
 
+    def begin_background_shutdown() -> None:
+        """Signal every worker pool before waiting for any split-phase worker."""
+        shutdown_begin_errors.clear()
+        legacy_shutdown_results.clear()
+
+        popular_signal = callback_shutdown_method(
+            shutdown_popular_search, "begin_shutdown"
+        )
+        if callable(popular_signal):
+            try:
+                popular_signal()
+            except Exception:
+                shutdown_begin_errors.append("popular")
+                logger.exception("popular.shutdown_signal_failed")
+        elif callable(shutdown_popular_search):
+            try:
+                invoke_legacy_shutdown(shutdown_popular_search, wait_timeout=0.0)
+            except Exception:
+                shutdown_begin_errors.append("popular")
+                logger.exception("popular.shutdown_signal_failed")
+
+        music_signal = callback_shutdown_method(
+            cancel_music_search, "begin_shutdown"
+        )
+        if callable(music_signal):
+            try:
+                music_signal()
+            except Exception:
+                shutdown_begin_errors.append("music")
+                logger.exception("music.shutdown_signal_failed")
+        elif callable(cancel_music_search):
+            try:
+                legacy_shutdown_results["music"] = (
+                    invoke_legacy_shutdown(
+                        cancel_music_search,
+                        shutdown=True,
+                        wait_timeout=shutdown_timeout,
+                    )
+                    is not False
+                )
+            except Exception:
+                legacy_shutdown_results["music"] = False
+                shutdown_begin_errors.append("music")
+                logger.exception("music.shutdown_signal_failed")
+
+        media_signal = callback_shutdown_method(
+            shutdown_media_workers, "begin_shutdown"
+        )
+        if callable(media_signal):
+            try:
+                media_signal()
+            except Exception:
+                shutdown_begin_errors.append("media")
+                logger.exception("media.shutdown_signal_failed")
+        elif callable(shutdown_media_workers):
+            try:
+                legacy_shutdown_results["media"] = (
+                    invoke_legacy_shutdown(
+                        shutdown_media_workers,
+                        wait_timeout=shutdown_timeout,
+                    ) is not False
+                )
+            except Exception:
+                legacy_shutdown_results["media"] = False
+                shutdown_begin_errors.append("media")
+                logger.exception("media.shutdown_signal_failed")
+
+        subscription_signal = (
+            service_shutdown_method(subscription_service, "begin_shutdown")
+            if subscription_service is not None
+            else None
+        )
+        if callable(subscription_signal):
+            try:
+                subscription_signal()
+            except Exception:
+                shutdown_begin_errors.append("subscription")
+                logger.exception("subscription.shutdown_signal_failed")
+        elif subscription_service is not None:
+            legacy_shutdown = getattr(subscription_service, "shutdown", None)
+            if callable(legacy_shutdown):
+                try:
+                    legacy_shutdown_results["subscription_begin"] = (
+                        invoke_legacy_shutdown(
+                            legacy_shutdown,
+                            wait_timeout=0.0,
+                        )
+                        is not False
+                    )
+                except Exception:
+                    legacy_shutdown_results["subscription_begin"] = False
+                    shutdown_begin_errors.append("subscription")
+                    logger.exception("subscription.shutdown_signal_failed")
+
+    def wait_background_shutdown(wait_timeout: float = 5.0) -> bool:
+        """Wait for every worker pool under one shared deadline."""
+        if (
+            isinstance(wait_timeout, bool)
+            or not isinstance(wait_timeout, (int, float))
+        ):
+            raise ValueError("wait_timeout must be finite and non-negative")
+        try:
+            timeout = float(wait_timeout)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(
+                "wait_timeout must be finite and non-negative"
+            ) from exc
+        if (
+            not math.isfinite(timeout)
+            or timeout < 0
+            or timeout > threading.TIMEOUT_MAX
+        ):
+            raise ValueError("wait_timeout must be finite and non-negative")
+        deadline = time.monotonic() + timeout
+        results = []
+
+        for name, callback in (
+            ("music", cancel_music_search),
+            ("popular", shutdown_popular_search),
+            ("media", shutdown_media_workers),
+        ):
+            wait_workers = callback_shutdown_method(callback, "wait_for_shutdown")
+            if callable(wait_workers):
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    results.append(bool(wait_workers(remaining)))
+                except Exception:
+                    results.append(False)
+                    logger.exception("%s.shutdown_wait_failed", name)
+            elif name in legacy_shutdown_results:
+                results.append(legacy_shutdown_results[name])
+            elif name == "popular" and callable(callback):
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    results.append(
+                        invoke_legacy_shutdown(
+                            callback,
+                            wait_timeout=remaining,
+                        )
+                        is not False
+                    )
+                except Exception:
+                    results.append(False)
+                    logger.exception("popular.shutdown_wait_failed")
+            else:
+                results.append(True)
+
+        if subscription_service is None:
+            results.append(True)
+        else:
+            subscription_wait = service_shutdown_method(
+                subscription_service, "wait_for_shutdown"
+            )
+            if callable(subscription_wait):
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    results.append(bool(subscription_wait(min(2.0, remaining))))
+                except Exception:
+                    results.append(False)
+                    logger.exception("subscription.shutdown_wait_failed")
+            else:
+                legacy_shutdown = getattr(subscription_service, "shutdown", None)
+                if callable(legacy_shutdown):
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        results.append(
+                            invoke_legacy_shutdown(
+                                legacy_shutdown,
+                                wait_timeout=min(2.0, remaining),
+                            )
+                            is not False
+                        )
+                    except Exception:
+                        results.append(False)
+                        logger.exception("subscription.shutdown_wait_failed")
+                else:
+                    results.append(
+                        legacy_shutdown_results.get("subscription_begin", True)
+                    )
+
+        return not shutdown_begin_errors and all(results)
+
+    cancel_all_music_searches.begin_shutdown = begin_background_shutdown
+    cancel_all_music_searches.wait_for_shutdown = wait_background_shutdown
     return cancel_all_music_searches
 
 
@@ -250,4 +400,6 @@ __all__ = [
     "register_handlers",
     "is_allowed_silent_admin_command",
     "is_allowed_silent_callback",
+    "get_maintenance_state",
+    "register_music_handlers",
 ]

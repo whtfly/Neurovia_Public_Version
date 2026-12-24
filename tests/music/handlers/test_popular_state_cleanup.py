@@ -6,8 +6,21 @@ from unittest.mock import MagicMock
 os.environ.setdefault("TELEGRAM_TOKEN", "test-telegram-token")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 
-from handlers import popular_handlers
-from services.artist_popular_service import PopularArtistResult, PopularArtistTrack
+from music.presentation.telegram import popular_handlers
+from music.infrastructure.providers.artist_popular_catalog import PopularArtistResult, PopularArtistTrack
+from music.infrastructure.task_queue import MusicTaskQueue
+from music.presentation.telegram import popular_state_store
+
+
+_original_register_popular_handlers = popular_handlers.register_popular_handlers
+
+
+def _register_popular_handlers(*args, **kwargs):
+    kwargs.setdefault("task_queue_factory", lambda **options: MusicTaskQueue(**options))
+    return _original_register_popular_handlers(*args, **kwargs)
+
+
+popular_handlers.register_popular_handlers = _register_popular_handlers
 
 
 class FakeBot:
@@ -26,12 +39,14 @@ class FakeBot:
             self.message_handlers.append(function)
             self.message_handler_options.append(kwargs)
             return function
+
         return decorator
 
     def callback_query_handler(self, **kwargs):
         def decorator(function):
             self.callback_handlers.append(function)
             return function
+
         return decorator
 
     def send_message(self, chat_id, text, **kwargs):
@@ -44,7 +59,8 @@ class FakeBot:
 
     def edit_message_text(self, text, **kwargs):
         self.edits.append((text, kwargs))
-        self.edit_event.set()
+        if kwargs.get("reply_markup") is not None:
+            self.edit_event.set()
 
     def answer_callback_query(self, *_args, **_kwargs):
         return None
@@ -56,7 +72,9 @@ class FakeBot:
 def make_message(chat_id, text):
     return SimpleNamespace(
         chat=SimpleNamespace(id=chat_id),
-        from_user=SimpleNamespace(id=chat_id, first_name="Test", last_name=None, username=None),
+        from_user=SimpleNamespace(
+            id=chat_id, first_name="Test", last_name=None, username=None
+        ),
         text=text,
         date=None,
         message_id=1,
@@ -65,7 +83,7 @@ def make_message(chat_id, text):
 
 def test_expired_popular_artist_callback_is_rejected(monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(popular_handlers.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(popular_state_store.time, "monotonic", lambda: clock[0])
     bot = FakeBot()
     execute_music_search = MagicMock()
     result = PopularArtistResult(
@@ -104,12 +122,14 @@ def test_expired_popular_artist_callback_is_rejected(monkeypatch):
     bot.callback_handlers[0](callback)
 
     execute_music_search.assert_not_called()
-    assert any("устарел" in text.lower() for chat_id, text in bot.sent if chat_id == 1001)
+    assert any(
+        "устарел" in text.lower() for chat_id, text in bot.sent if chat_id == 1001
+    )
 
- 
+
 def test_expired_artist_prompt_does_not_release_unreserved_guard_capacity(monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(popular_handlers.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(popular_state_store.time, "monotonic", lambda: clock[0])
 
     class Guard:
         def __init__(self):
@@ -163,7 +183,7 @@ def test_popular_worker_is_joined_during_shutdown():
     )
 
     class BlockingService:
-        def get_popular_tracks(self, _query):
+        def get_popular_tracks(self, _query, *, deadline=None, cancel_event=None):
             started.set()
             finish.wait(timeout=2.0)
             return result
@@ -181,7 +201,9 @@ def test_popular_worker_is_joined_during_shutdown():
     assert not shutdown_workers(wait_timeout=0.0)
     finish.set()
     assert shutdown_workers(wait_timeout=1.0)
-    assert not bot.edits
+    assert not any(
+        kwargs.get("reply_markup") is not None for _text, kwargs in bot.edits
+    )
 
 
 def test_group_popular_artist_state_and_callbacks_are_user_scoped():
@@ -207,7 +229,7 @@ def test_group_popular_artist_state_and_callbacks_are_user_scoped():
     }
 
     class ConcurrentArtistService:
-        def get_popular_tracks(self, query):
+        def get_popular_tracks(self, query, *, deadline=None, cancel_event=None):
             with started_lock:
                 started_queries.add(query)
                 if len(started_queries) == 2:
@@ -218,7 +240,12 @@ def test_group_popular_artist_state_and_callbacks_are_user_scoped():
     class EventBot(FakeBot):
         def edit_message_text(self, text, **kwargs):
             super().edit_message_text(text, **kwargs)
-            if len(self.edits) >= 2:
+            result_edits = [
+                kwargs
+                for _text, kwargs in self.edits
+                if kwargs.get("reply_markup") is not None
+            ]
+            if len(result_edits) >= 2:
                 edits_ready.set()
 
     bot = EventBot()
@@ -261,80 +288,97 @@ def test_group_popular_artist_state_and_callbacks_are_user_scoped():
     markup_by_artist = {
         "Radiohead": kwargs["reply_markup"]
         for text, kwargs in bot.edits
-        if "Radiohead" in text
+        if "Radiohead" in text and kwargs.get("reply_markup") is not None
     }
     alice_data = markup_by_artist["Radiohead"].keyboard[0][0].callback_data
     bob_data = next(
         kwargs["reply_markup"].keyboard[0][0].callback_data
         for text, kwargs in bot.edits
-        if "Nirvana" in text
+        if "Nirvana" in text and kwargs.get("reply_markup") is not None
     )
 
     alice_status_id = next(
         kwargs["message_id"]
         for text, kwargs in bot.edits
-        if "Radiohead" in text
+        if "Radiohead" in text and kwargs.get("reply_markup") is not None
     )
 
     alice_again_data = next(
         kwargs["reply_markup"].keyboard[-1][0].callback_data
         for text, kwargs in bot.edits
-        if "Radiohead" in text
+        if "Radiohead" in text and kwargs.get("reply_markup") is not None
     )
 
     # The "another artist" button is scoped to the owner as well.
     sent_before_foreign_again = len(bot.sent)
-    bot.callback_handlers[0](SimpleNamespace(
-        id="bob-using-alice-again-button",
-        data=alice_again_data,
-        message=SimpleNamespace(
-            chat=SimpleNamespace(id=chat_id),
-            message_id=alice_status_id,
-        ),
-        from_user=SimpleNamespace(id=bob_id),
-    ))
+    bot.callback_handlers[0](
+        SimpleNamespace(
+            id="bob-using-alice-again-button",
+            data=alice_again_data,
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id),
+                message_id=alice_status_id,
+            ),
+            from_user=SimpleNamespace(id=bob_id),
+        )
+    )
     assert len(bot.sent) == sent_before_foreign_again + 1
     assert "другого пользователя" in bot.sent[-1][1].lower()
 
     # Bob cannot use Alice's visible button to select Alice's track.
-    bot.callback_handlers[0](SimpleNamespace(
-        id="bob-using-alice-button",
-        data=alice_data,
-        message=SimpleNamespace(
-            chat=SimpleNamespace(id=chat_id),
-            message_id=alice_status_id,
-        ),
-        from_user=SimpleNamespace(id=bob_id),
-    ))
+    bot.callback_handlers[0](
+        SimpleNamespace(
+            id="bob-using-alice-button",
+            data=alice_data,
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id),
+                message_id=alice_status_id,
+            ),
+            from_user=SimpleNamespace(id=bob_id),
+        )
+    )
     execute_music_search.assert_not_called()
 
     # Each owner can still select their own result independently.
-    bot.callback_handlers[0](SimpleNamespace(
-        id="alice-own-button",
-        data=alice_data,
-        message=SimpleNamespace(
-            chat=SimpleNamespace(id=chat_id),
-            message_id=alice_status_id,
-        ),
-        from_user=SimpleNamespace(id=alice_id),
-    ))
-    bot.callback_handlers[0](SimpleNamespace(
-        id="bob-own-button",
-        data=bob_data,
-        message=SimpleNamespace(
-            chat=SimpleNamespace(id=chat_id),
-            message_id=999,
-        ),
-        from_user=SimpleNamespace(id=bob_id),
-    ))
+    bot.callback_handlers[0](
+        SimpleNamespace(
+            id="alice-own-button",
+            data=alice_data,
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id),
+                message_id=alice_status_id,
+            ),
+            from_user=SimpleNamespace(id=alice_id),
+        )
+    )
+    bot.callback_handlers[0](
+        SimpleNamespace(
+            id="bob-own-button",
+            data=bob_data,
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id),
+                message_id=999,
+            ),
+            from_user=SimpleNamespace(id=bob_id),
+        )
+    )
 
-    assert [call.kwargs["actor_id"] for call in execute_music_search.call_args_list] == [
+    assert [
+        call.kwargs["actor_id"] for call in execute_music_search.call_args_list
+    ] == [
         alice_id,
         bob_id,
     ]
-    assert execute_music_search.call_args_list[0].kwargs["direct_track"]["title"] == "Creep"
-    assert execute_music_search.call_args_list[1].kwargs["direct_track"]["title"] == "Heart-Shaped Box"
+    assert (
+        execute_music_search.call_args_list[0].kwargs["direct_track"]["title"]
+        == "Creep"
+    )
+    assert (
+        execute_music_search.call_args_list[1].kwargs["direct_track"]["title"]
+        == "Heart-Shaped Box"
+    )
     assert shutdown_workers(wait_timeout=1.0)
+
 
 def test_removing_bot_from_group_invalidates_active_top10_result():
     import threading
@@ -347,7 +391,7 @@ def test_removing_bot_from_group_invalidates_active_top10_result():
     )
 
     class BlockingService:
-        def get_popular_tracks(self, _query):
+        def get_popular_tracks(self, _query, *, deadline=None, cancel_event=None):
             started.set()
             finish.wait(timeout=2)
             return result
@@ -385,7 +429,10 @@ def test_removing_bot_from_group_invalidates_active_top10_result():
     finish.set()
     assert shutdown_workers(wait_timeout=1)
 
-    assert bot.edits == []
+    assert not any(
+        kwargs.get("reply_markup") is not None for _text, kwargs in bot.edits
+    )
+
 
 def test_chat_removal_does_not_cancel_top10_searches_in_other_groups():
     import threading
@@ -408,7 +455,7 @@ def test_chat_removal_does_not_cancel_top10_searches_in_other_groups():
     }
 
     class MultiGroupService:
-        def get_popular_tracks(self, query):
+        def get_popular_tracks(self, query, *, deadline=None, cancel_event=None):
             with started_lock:
                 started.add(query)
                 if len(started) == 2:
@@ -453,12 +500,21 @@ def test_chat_removal_does_not_cancel_top10_searches_in_other_groups():
     finish.set()
 
     deadline = time.monotonic() + 1
-    while time.monotonic() < deadline and not bot.edits:
+    result_edits = []
+    while time.monotonic() < deadline:
+        result_edits = [
+            (text, kwargs)
+            for text, kwargs in bot.edits
+            if kwargs.get("reply_markup") is not None
+        ]
+        if result_edits:
+            break
         time.sleep(0.01)
 
     assert shutdown_workers(wait_timeout=1)
-    assert len(bot.edits) == 1
-    assert "Nirvana" in bot.edits[0][0]
+    assert len(result_edits) == 1
+    assert "Nirvana" in result_edits[0][0]
+
 
 def test_anonymous_sender_cannot_open_top10_prompt():
     bot = FakeBot()
@@ -537,3 +593,38 @@ def test_top10_callback_without_sender_id_cannot_select_track():
 
     execute_music_search.assert_not_called()
 
+
+def test_popular_state_pruning_removes_prompt_message_ids(monkeypatch):
+    from music.presentation.telegram.popular_state_store import (
+        PopularArtistStateStore,
+    )
+
+    clock = [0.0]
+    monkeypatch.setattr(popular_state_store.time, "monotonic", lambda: clock[0])
+    store = PopularArtistStateStore(ttl_seconds=10, max_entries=2)
+    scope_key, generation = store.begin_prompt(-100123, 456)
+    assert store.attach_prompt_message(scope_key, generation, 789)
+
+    clock[0] = 11.0
+    store.prune()
+
+    assert store.snapshot(scope_key) is None
+
+
+def test_cancel_scope_is_idempotent_for_an_already_cancelled_scope():
+    from music.domain.session_fsm import MusicSessionPhase
+    from music.presentation.telegram.popular_state_store import (
+        PopularArtistStateStore,
+    )
+
+    store = PopularArtistStateStore(ttl_seconds=60, max_entries=10)
+    scope_key, _generation = store.begin_prompt(123, 456)
+
+    first_generation = store.cancel_scope(scope_key)
+    second_generation = store.cancel_scope(scope_key)
+
+    assert first_generation == second_generation
+    snapshot = store.snapshot(scope_key)
+    assert snapshot is not None
+    assert snapshot.generation == first_generation
+    assert snapshot.phase is MusicSessionPhase.CANCELLED

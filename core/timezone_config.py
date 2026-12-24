@@ -1,4 +1,5 @@
 """Настраивает часовой пояс, общий для Neurovia и независимого контроллера."""
+
 from __future__ import annotations
 import os
 from pathlib import Path
@@ -8,7 +9,9 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BASE_DIR / ".env")
 
-BOT_TIMEZONE_NAME = os.getenv("BOT_TIMEZONE", "Europe/Moscow").strip() or "Europe/Moscow"
+BOT_TIMEZONE_NAME = (
+    os.getenv("BOT_TIMEZONE", "Europe/Moscow").strip() or "Europe/Moscow"
+)
 try:
     BOT_TZ = ZoneInfo(BOT_TIMEZONE_NAME)
 except ZoneInfoNotFoundError as exc:

@@ -35,10 +35,20 @@ class SQLiteRuntimeMetricsStore:
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout должен быть положительным числом.")
-        if not isinstance(max_events, int) or isinstance(max_events, bool) or max_events < 1:
+        if (
+            not isinstance(max_events, int)
+            or isinstance(max_events, bool)
+            or max_events < 1
+        ):
             raise ValueError("max_events должен быть положительным целым числом.")
-        if not isinstance(daily_retention_days, int) or isinstance(daily_retention_days, bool) or daily_retention_days < 1:
-            raise ValueError("daily_retention_days должен быть положительным целым числом.")
+        if (
+            not isinstance(daily_retention_days, int)
+            or isinstance(daily_retention_days, bool)
+            or daily_retention_days < 1
+        ):
+            raise ValueError(
+                "daily_retention_days должен быть положительным целым числом."
+            )
         if event_retention.total_seconds() <= 0:
             raise ValueError("event_retention должен быть положительным интервалом.")
 
@@ -196,21 +206,30 @@ class SQLiteRuntimeMetricsStore:
             # Migrate existing installations without rebuilding their metrics.
             migrations = {
                 "runtime_daily_stats": (
-                    "ai_requests", "delegated", "admin_requests",
-                    "admin_ai_requests", "admin_tokens", "admin_prompt_tokens",
+                    "ai_requests",
+                    "delegated",
+                    "admin_requests",
+                    "admin_ai_requests",
+                    "admin_tokens",
+                    "admin_prompt_tokens",
                     "admin_completion_tokens",
                 ),
                 "runtime_usage_type_daily_stats": (
-                    "admin_tokens", "admin_prompt_tokens", "admin_completion_tokens",
+                    "admin_tokens",
+                    "admin_prompt_tokens",
+                    "admin_completion_tokens",
                 ),
                 "runtime_model_daily_stats": ("admin_tokens",),
                 "runtime_feature_daily_stats": (
-                    "admin_requests", "admin_success", "admin_errors",
+                    "admin_requests",
+                    "admin_success",
+                    "admin_errors",
                 ),
             }
             for table, names in migrations.items():
                 existing = {
-                    row["name"] for row in connection.execute(
+                    row["name"]
+                    for row in connection.execute(
                         f"PRAGMA table_info({table})"
                     ).fetchall()
                 }
@@ -340,8 +359,10 @@ class SQLiteRuntimeMetricsStore:
             raise ValueError("A request cannot be both failed and delegated")
         day = now.astimezone(BOT_TZ).date().isoformat()
         normalized_user = str(user_id) if user_id is not None and not is_admin else None
-        outcome = "delegated" if is_delegated else (
-            "result_error" if is_error else "result_success"
+        outcome = (
+            "delegated"
+            if is_delegated
+            else ("result_error" if is_error else "result_success")
         )
         with self._connection(write=True) as connection:
             self._ensure_day(connection, day)
@@ -377,7 +398,9 @@ class SQLiteRuntimeMetricsStore:
             )
             # Delegation is routing, not a completed product-feature response.
             if not is_delegated:
-                feature_key = str(feature or "unknown").strip().lower()[:32] or "unknown"
+                feature_key = (
+                    str(feature or "unknown").strip().lower()[:32] or "unknown"
+                )
                 request_column = "admin_requests" if is_admin else "requests"
                 success_column = "admin_success" if is_admin else "success"
                 error_column = "admin_errors" if is_admin else "errors"
@@ -473,7 +496,9 @@ class SQLiteRuntimeMetricsStore:
         )
         token_column = "admin_tokens" if is_admin else "tokens"
         prompt_column = "admin_prompt_tokens" if is_admin else "prompt_tokens"
-        completion_column = "admin_completion_tokens" if is_admin else "completion_tokens"
+        completion_column = (
+            "admin_completion_tokens" if is_admin else "completion_tokens"
+        )
         model_key = str(model)[:100] if model else None
         with self._connection(write=True) as connection:
             self._ensure_day(connection, day)
@@ -505,7 +530,8 @@ class SQLiteRuntimeMetricsStore:
                     admin_completion_tokens = admin_completion_tokens + excluded.admin_completion_tokens
                 """,
                 (
-                    day, category,
+                    day,
+                    category,
                     0 if is_admin else total_tokens,
                     0 if is_admin else prompt_tokens,
                     0 if is_admin else completion_tokens,
@@ -523,7 +549,13 @@ class SQLiteRuntimeMetricsStore:
                         completion_tokens = completion_tokens + ?
                     WHERE day = ? AND user_id = ?
                     """,
-                    (total_tokens, prompt_tokens, completion_tokens, day, normalized_user),
+                    (
+                        total_tokens,
+                        prompt_tokens,
+                        completion_tokens,
+                        day,
+                        normalized_user,
+                    ),
                 )
 
             if model_key:
@@ -536,7 +568,8 @@ class SQLiteRuntimeMetricsStore:
                         admin_tokens = admin_tokens + excluded.admin_tokens
                     """,
                     (
-                        day, model_key,
+                        day,
+                        model_key,
                         0 if is_admin else total_tokens,
                         total_tokens if is_admin else 0,
                     ),
@@ -756,14 +789,22 @@ class SQLiteRuntimeMetricsStore:
             ).fetchone()
 
         fields = (
-            "requests", "admin_requests", "success", "errors",
-            "tokens", "prompt_tokens", "completion_tokens",
+            "requests",
+            "admin_requests",
+            "success",
+            "errors",
+            "tokens",
+            "prompt_tokens",
+            "completion_tokens",
         )
         today_data = {
             field: (
                 int(today_row[field] + today_row[f"admin_{field}"])
-                if today_row is not None and field in {"tokens", "prompt_tokens", "completion_tokens"}
-                else int(today_row[field]) if today_row is not None else 0
+                if today_row is not None
+                and field in {"tokens", "prompt_tokens", "completion_tokens"}
+                else int(today_row[field])
+                if today_row is not None
+                else 0
             )
             for field in fields
         }
@@ -813,8 +854,12 @@ class SQLiteRuntimeMetricsStore:
         }
         statuses = [row["status"] for row in events]
         last_24h = {
-            "requests": sum(status in {"received", "success", "error"} for status in statuses),
-            "success": sum(status in {"success", "result_success"} for status in statuses),
+            "requests": sum(
+                status in {"received", "success", "error"} for status in statuses
+            ),
+            "success": sum(
+                status in {"success", "result_success"} for status in statuses
+            ),
             "errors": sum(status in {"error", "result_error"} for status in statuses),
         }
 
@@ -832,7 +877,8 @@ class SQLiteRuntimeMetricsStore:
         average_latency = sum(samples) / len(samples) if samples else None
         p95_latency = (
             ordered_samples[max(0, math.ceil(len(ordered_samples) * 0.95) - 1)]
-            if ordered_samples else None
+            if ordered_samples
+            else None
         )
 
         last_error = None

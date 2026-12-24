@@ -4,6 +4,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from music.domain.session_fsm import MusicSessionPhase
+
 
 @dataclass
 class MusicSearchSession:
@@ -15,11 +17,14 @@ class MusicSearchSession:
     clues: list[str] = field(default_factory=list)
     candidates: list[dict] = field(default_factory=list)
     audio_results: list[dict] = field(default_factory=list)
-    phase: str = "lyrics_search"
+    phase: MusicSessionPhase = MusicSessionPhase.LYRICS_SEARCHING
+    attempt_token: int = 0
+    ui_generation: int = 0
     last_activity: float = field(default_factory=time.monotonic)
     started_at: float = field(default_factory=time.perf_counter)
     status_message_id: int | None = None
     results_message_id: int | None = None
+    completed_audio_message_id: int | None = None
     ui_message_ids: set[int] = field(default_factory=set)
     # Session-local download circuit breaker; new searches still query every provider.
     unavailable_sources: set[str] = field(default_factory=set)
@@ -36,6 +41,10 @@ class MusicSearchSession:
     rejected_track_ids: set[str] = field(default_factory=set)
     rejected_tracks: set[tuple[str, str]] = field(default_factory=set)
     awaiting_clue_expires_at: float | None = None
-    guard_reserved: bool = False
     upload_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
+    def __setattr__(self, name: str, value) -> None:
+        """Keep legacy string assignments compatible while storing typed phases."""
+        if name == "phase" and not isinstance(value, MusicSessionPhase):
+            value = MusicSessionPhase(value)
+        super().__setattr__(name, value)

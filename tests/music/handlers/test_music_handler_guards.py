@@ -7,8 +7,30 @@ from unittest.mock import MagicMock
 os.environ.setdefault("TELEGRAM_TOKEN", "test-telegram-token")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 
-from handlers import music_handlers
+from music.presentation.telegram import music_handlers
 from services.mode_manager import ModeManager
+from music.infrastructure.task_queue import MusicTaskQueue
+
+
+_original_register_music_handlers = music_handlers.register_music_handlers
+
+
+def _register_music_handlers(*args, **kwargs):
+    kwargs.setdefault(
+        "task_queue_factory",
+        lambda: MusicTaskQueue(max_workers=4, max_pending=100),
+    )
+    return _original_register_music_handlers(*args, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def _patch_register_music_handlers(monkeypatch):
+    """Keep the compatibility-module patch local to each test."""
+    monkeypatch.setattr(
+        music_handlers,
+        "register_music_handlers",
+        _register_music_handlers,
+    )
 
 
 class FakeBot:
@@ -91,19 +113,24 @@ def test_invalid_direct_track_does_not_release_unreserved_request_guard():
     )
 
     assert [call["category"] for call in guard.acquire_calls] == [
-        "music", "music_search"
+        "music",
+        "music_search",
     ]
     assert all(call["reserve_concurrency"] is False for call in guard.acquire_calls)
     assert all(call["user_id"] == 123 for call in guard.acquire_calls)
     assert guard.released == []
 
 
-def test_failed_search_status_message_does_not_release_unreserved_request_guard(monkeypatch):
+def test_failed_search_status_message_does_not_release_unreserved_request_guard(
+    monkeypatch,
+):
     bot = FakeBot()
     bot.fail_send = True
     guard = FakeGuard()
     execute_music_search = make_search(bot, guard)
-    monkeypatch.setattr(music_handlers, "extract_artist_search_query", lambda _query: None)
+    monkeypatch.setattr(
+        music_handlers, "extract_artist_search_query", lambda _query: None
+    )
 
     with pytest.raises(RuntimeError, match="Telegram unavailable"):
         execute_music_search(
@@ -113,7 +140,8 @@ def test_failed_search_status_message_does_not_release_unreserved_request_guard(
         )
 
     assert [call["category"] for call in guard.acquire_calls] == [
-        "music", "music_search"
+        "music",
+        "music_search",
     ]
     assert [call["content_length"] for call in guard.acquire_calls] == [29, 29]
     assert all(call["reserve_concurrency"] is False for call in guard.acquire_calls)
@@ -148,10 +176,12 @@ def test_variant_query_uses_resolved_track_identity_instead_of_lyric_clue():
 
 
 def test_variant_query_falls_back_to_latest_clue_without_candidate():
-    assert music_handlers._build_music_variant_query(
-        ["первая строка", "последняя строка"], [], "slowed"
-    ) == "последняя строка slowed"
-
+    assert (
+        music_handlers._build_music_variant_query(
+            ["первая строка", "последняя строка"], [], "slowed"
+        )
+        == "последняя строка slowed"
+    )
 
 
 @pytest.mark.parametrize("phase", ["audio_candidates", "completed"])
@@ -164,9 +194,10 @@ def test_variant_refinement_is_allowed_after_audio_results(phase):
         phase=phase,
         mode="search",
     )
-    assert music_handlers._detect_session_music_variant(
-        session, "сделай speed up"
-    ) == "speed up"
+    assert (
+        music_handlers._detect_session_music_variant(session, "сделай speed up")
+        == "speed up"
+    )
 
 
 def test_variant_refinement_is_not_allowed_in_lyrics_mode_or_other_phases():
@@ -178,11 +209,26 @@ def test_variant_refinement_is_not_allowed_in_lyrics_mode_or_other_phases():
         phase="completed",
         mode="lyrics",
     )
-    assert music_handlers._detect_session_music_variant(
-        session, "сделай speed up"
-    ) is None
+    assert (
+        music_handlers._detect_session_music_variant(session, "сделай speed up") is None
+    )
     session.mode = "search"
     session.phase = "lyrics_search"
-    assert music_handlers._detect_session_music_variant(
-        session, "сделай speed up"
-    ) is None
+    assert (
+        music_handlers._detect_session_music_variant(session, "сделай speed up") is None
+    )
+
+
+def test_explicit_lyrics_worker_routes_all_feedback_through_session_delivery():
+    import inspect
+
+    from music.presentation.telegram.music_explicit_lyrics import (
+        MusicExplicitLyricsWorkflow,
+    )
+
+    worker_source = inspect.getsource(
+        MusicExplicitLyricsWorkflow.run_explicit_lyrics_search
+    )
+
+    assert "bot.send_message(" not in worker_source
+    assert worker_source.count("send_session_message(") == 3

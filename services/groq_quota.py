@@ -34,14 +34,20 @@ class GroqQuotaManager:
             raise ValueError("At least one Groq model quota must be configured")
         for model, limits in limits_by_model.items():
             required = {"rpm", "rpd"}
-            required |= {"audio_hour", "audio_day"} if "audio_hour" in limits else {"tpm", "tpd"}
+            required |= (
+                {"audio_hour", "audio_day"}
+                if "audio_hour" in limits
+                else {"tpm", "tpd"}
+            )
             if not model or any(
                 not isinstance(limits.get(key), int)
                 or isinstance(limits.get(key), bool)
                 or limits[key] < 1
                 for key in required
             ):
-                raise ValueError(f"Invalid Groq quota configuration for model {model!r}")
+                raise ValueError(
+                    f"Invalid Groq quota configuration for model {model!r}"
+                )
         self.store = store
         self.limits_by_model = {
             model: dict(limits) for model, limits in limits_by_model.items()
@@ -142,8 +148,12 @@ class GroqQuotaManager:
                 snapshot["limits"] = {
                     "rpm": self._effective_limit(limits["rpm"], self.safety_margin),
                     "rpd": self._effective_limit(limits["rpd"], self.safety_margin),
-                    "audio_hour": self._effective_limit(limits["audio_hour"], self.safety_margin),
-                    "audio_day": self._effective_limit(limits["audio_day"], self.safety_margin),
+                    "audio_hour": self._effective_limit(
+                        limits["audio_hour"], self.safety_margin
+                    ),
+                    "audio_day": self._effective_limit(
+                        limits["audio_day"], self.safety_margin
+                    ),
                 }
             else:
                 snapshot["limits"] = {
@@ -163,7 +173,8 @@ class GroqQuotaManager:
             reservation_id,
             actual_tokens=(
                 max(0, int(actual_tokens))
-                if isinstance(actual_tokens, (int, float)) and not isinstance(actual_tokens, bool)
+                if isinstance(actual_tokens, (int, float))
+                and not isinstance(actual_tokens, bool)
                 else None
             ),
         )
@@ -223,7 +234,9 @@ class GroqQuotaManager:
         values = {
             "limit_requests": read_int("x-ratelimit-limit-requests"),
             "remaining_requests": read_int("x-ratelimit-remaining-requests"),
-            "reset_requests_at": self._reset_at(headers, "x-ratelimit-reset-requests", now),
+            "reset_requests_at": self._reset_at(
+                headers, "x-ratelimit-reset-requests", now
+            ),
             "limit_tokens": read_int("x-ratelimit-limit-tokens"),
             "remaining_tokens": read_int("x-ratelimit-remaining-tokens"),
             "reset_tokens_at": self._reset_at(headers, "x-ratelimit-reset-tokens", now),
@@ -274,7 +287,9 @@ def parse_duration_seconds(value: Any) -> float | None:
         pass
 
     matches = re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h)", raw)
-    if not matches or "".join(number + unit for number, unit in matches) != raw.replace(" ", ""):
+    if not matches or "".join(number + unit for number, unit in matches) != raw.replace(
+        " ", ""
+    ):
         return None
     factors = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
     return sum(float(number) * factors[unit] for number, unit in matches)
@@ -282,6 +297,7 @@ def parse_duration_seconds(value: Any) -> float | None:
 
 def estimate_chat_prompt_tokens(kwargs: dict[str, Any]) -> int:
     """Estimate only the input side of a chat request."""
+
     def estimate(value: Any) -> int:
         if isinstance(value, str):
             return math.ceil(len(value.encode("utf-8")) / 3)

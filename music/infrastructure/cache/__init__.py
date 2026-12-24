@@ -1,0 +1,1 @@
+"""Persistent music infrastructure adapters."""

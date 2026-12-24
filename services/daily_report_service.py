@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from datetime import datetime, time as datetime_time, timedelta
 from pathlib import Path
@@ -18,7 +19,6 @@ from storage.daily_report_store import (
 )
 
 logger = logging.getLogger(__name__)
-
 
 
 class DailyReportService:
@@ -39,6 +39,8 @@ class DailyReportService:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._stopping = False
+        self._stop_joining = False
         database = Path(database_path)
         target_reports_dir = (
             Path(reports_dir)
@@ -58,24 +60,73 @@ class DailyReportService:
         if not self.admin_chat_id:
             return
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._stopping or (
+                self._thread is not None and self._thread.is_alive()
+            ):
                 return
             self._stop_event.clear()
-            self._thread = threading.Thread(
-                target=self._run,
+            thread = threading.Thread(
+                target=self._run_with_cleanup,
                 name="neurovia-daily-reports",
                 daemon=True,
             )
-            self._thread.start()
+            self._thread = thread
+            try:
+                thread.start()
+            except Exception:
+                self._thread = None
+                raise
 
-    def stop(self) -> bool:
-        """Stop the worker without blocking shutdown indefinitely."""
-        self._stop_event.set()
-        thread = self._thread
-        if thread is None:
-            return True
-        thread.join(3.0)
-        return not thread.is_alive()
+    def stop(self, timeout: float = 8.0) -> bool:
+        """Signal the worker and wait no longer than the supplied timeout."""
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+        ):
+            raise ValueError("timeout must be a finite non-negative number")
+        try:
+            timeout = float(timeout)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(
+                "timeout must be a finite non-negative number"
+            ) from exc
+        if (
+            not math.isfinite(timeout)
+            or timeout < 0
+            or timeout > threading.TIMEOUT_MAX
+        ):
+            raise ValueError("timeout must be a finite non-negative number")
+        with self._lock:
+            thread = self._thread
+            if thread is None:
+                return not self._stopping
+            self._stop_event.set()
+            self._stopping = True
+            if thread is threading.current_thread():
+                return False
+            self._stop_joining = True
+        try:
+            thread.join(timeout)
+        finally:
+            with self._lock:
+                self._stop_joining = False
+                stopped = not thread.is_alive()
+                if stopped:
+                    if self._thread is thread:
+                        self._thread = None
+                    self._stopping = False
+        return stopped
+
+    def _run_with_cleanup(self) -> None:
+        """Clear lifecycle state after the worker exits without racing a join."""
+        try:
+            self._run()
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    if not self._stop_joining:
+                        self._stopping = False
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -86,9 +137,7 @@ class DailyReportService:
                     datetime_time.min,
                     tzinfo=BOT_TZ,
                 ) + timedelta(seconds=15)
-                self._stop_event.wait(
-                    max(1.0, (grace_deadline - now).total_seconds())
-                )
+                self._stop_event.wait(max(1.0, (grace_deadline - now).total_seconds()))
                 continue
             try:
                 self.run_pending()
@@ -119,8 +168,7 @@ class DailyReportService:
         admin = report.get("admin", {})
         has_admin_activity = bool(admin.get("requests", 0) or admin.get("tokens", 0))
         has_moderation_activity = moderation.get("available") and any(
-            moderation.get(key, 0)
-            for key in ("mutes", "blocks", "spam_rejections")
+            moderation.get(key, 0) for key in ("mutes", "blocks", "spam_rejections")
         )
         if (
             not any(
@@ -207,23 +255,27 @@ class DailyReportService:
         if not report["acquisition"]["new_users_by_first_source"]:
             lines.append("• Нет данных")
         if has_admin_activity:
-            lines.extend([
-                "",
-                "<b>Активность администраторов</b>",
-                f"• Запросов и действий: <code>{admin.get('requests', 0)}</code>",
-                f"• AI-запросов: <code>{admin.get('ai_requests', 0)}</code>",
-                f"• Токенов Groq: <code>{DailyReportService._format_number(admin.get('tokens', 0))}</code>",
-            ])
+            lines.extend(
+                [
+                    "",
+                    "<b>Активность администраторов</b>",
+                    f"• Запросов и действий: <code>{admin.get('requests', 0)}</code>",
+                    f"• AI-запросов: <code>{admin.get('ai_requests', 0)}</code>",
+                    f"• Токенов Groq: <code>{DailyReportService._format_number(admin.get('tokens', 0))}</code>",
+                ]
+            )
         lines.extend(["", "<b>Модерация</b>"])
         if moderation["available"]:
-            lines.extend([
-                f"• Мутов: <code>{moderation['mutes']}</code>",
-                f"• Блокировок: <code>{moderation['blocks']}</code>",
-                (
-                    "• Отклонённых спам/лимит-запросов: "
-                    f"<code>{moderation['spam_rejections']}</code>"
-                ),
-            ])
+            lines.extend(
+                [
+                    f"• Мутов: <code>{moderation['mutes']}</code>",
+                    f"• Блокировок: <code>{moderation['blocks']}</code>",
+                    (
+                        "• Отклонённых спам/лимит-запросов: "
+                        f"<code>{moderation['spam_rejections']}</code>"
+                    ),
+                ]
+            )
         else:
             lines.append("• Дневные счётчики недоступны")
         return "\n".join(lines)
@@ -240,16 +292,18 @@ class DailyReportService:
                     self.admin_chat_id,
                     self._format_message(report),
                     parse_mode="HTML",
-                )
+                    timeout=4,
+                ),
+                stop_event=self._stop_event,
             )
-            if (
-                message is None
-                or getattr(message, "text", None) == DELIVERY_FALLBACK
-            ):
+            if message is None or getattr(message, "text", None) == DELIVERY_FALLBACK:
                 raise RuntimeError("Telegram summary message was not delivered")
             # Telegram and SQLite cannot share a transaction. Persist the
             # acknowledged summary before starting the second delivery step.
             self.store.mark_summary_sent(report_day)
+
+        if self._stop_event.is_set():
+            raise RuntimeError("daily report delivery cancelled during shutdown")
 
         def send_document():
             with path.open("rb") as document:
@@ -257,15 +311,19 @@ class DailyReportService:
                     self.admin_chat_id,
                     document,
                     caption=f"Полный JSON-отчёт Neurovia за {report['date']}",
+                    timeout=4,
                 )
 
-        document_message = _send_with_rate_limit_retry(send_document)
+        document_message = _send_with_rate_limit_retry(
+            send_document,
+            stop_event=self._stop_event,
+        )
         if document_message is None:
             raise RuntimeError("Telegram JSON document was not delivered")
 
     def run_pending(self) -> int:
         """Deliver all overdue reports in order; stop at the first failed day."""
-        if not self.admin_chat_id:
+        if not self.admin_chat_id or self._stop_event.is_set():
             return 0
         now = self._clock().astimezone(BOT_TZ)
         self.store.ensure_backlog(now.date())

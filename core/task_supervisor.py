@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from concurrent.futures import Future, wait
@@ -16,24 +17,44 @@ class TaskSupervisor:
     """Owns submitted Future lifetimes across services without owning their executors.
 
     Executors retain their existing worker limits and provider-specific admission
-    controls. The supervisor only tracks submitted work, rejects late submissions
-    during shutdown, cancels queued futures, and waits for running work to finish.
+    controls. The supervisor tracks submitted work, rejects new top-level submissions
+    during shutdown, and allows already-running tasks to submit nested work while a
+    graceful drain is in progress. Emergency shutdown disables that exception.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._futures: set[Future] = set()
         self._accepting = True
+        self._allow_nested_submissions = False
+        self._active_worker_threads: set[int] = set()
         self._shutdown_deadline: float | None = None
 
     def submit(self, executor, function, *args, **kwargs) -> Future[T]:
         """Submit and register work atomically against the shutdown admission gate."""
+        worker_thread_id = threading.get_ident()
         with self._lock:
-            if not self._accepting:
+            nested_submission = (
+                worker_thread_id in self._active_worker_threads
+                and self._allow_nested_submissions
+            )
+            if not self._accepting and not nested_submission:
                 future: Future[T] = Future()
                 future.cancel()
                 return future
-            future = executor.submit(function, *args, **kwargs)
+
+            def run_supervised():
+                """Mark the worker so an active task may finish its nested work."""
+                current_thread_id = threading.get_ident()
+                with self._lock:
+                    self._active_worker_threads.add(current_thread_id)
+                try:
+                    return function(*args, **kwargs)
+                finally:
+                    with self._lock:
+                        self._active_worker_threads.discard(current_thread_id)
+
+            future = executor.submit(run_supervised)
             self._futures.add(future)
 
         future.add_done_callback(self._discard)
@@ -44,9 +65,13 @@ class TaskSupervisor:
         with self._lock:
             self._futures.add(future)
             accepting = self._accepting
+            nested_submission = (
+                threading.get_ident() in self._active_worker_threads
+                and self._allow_nested_submissions
+            )
 
         future.add_done_callback(self._discard)
-        if not accepting:
+        if not accepting and not nested_submission:
             # A running Future cannot be force-stopped; cancellation only removes
             # work that has not started, while wait_for_shutdown observes the rest.
             future.cancel()
@@ -58,10 +83,22 @@ class TaskSupervisor:
 
     def begin_shutdown(self, timeout: float) -> None:
         """Stop admission and establish one monotonic deadline for all waiters."""
-        normalized_timeout = max(0.0, float(timeout))
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError("timeout must be finite and non-negative")
+        try:
+            normalized_timeout = float(timeout)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("timeout must be finite and non-negative") from exc
+        if (
+            not math.isfinite(normalized_timeout)
+            or normalized_timeout < 0
+            or normalized_timeout > threading.TIMEOUT_MAX
+        ):
+            raise ValueError("timeout must be finite and non-negative")
         with self._lock:
             if self._shutdown_deadline is None:
                 self._accepting = False
+                self._allow_nested_submissions = normalized_timeout > 0.0
                 self._shutdown_deadline = time.monotonic() + normalized_timeout
             futures = tuple(self._futures)
 
@@ -86,27 +123,30 @@ class TaskSupervisor:
     def wait_for_shutdown(self) -> bool:
         """Wait only until the shared deadline; never pretend running threads stopped."""
         with self._lock:
-            futures = tuple(self._futures)
             deadline = self._shutdown_deadline
         if deadline is None:
             raise RuntimeError("begin_shutdown() must be called before waiting")
-        if futures:
-            wait(futures, timeout=max(0.0, deadline - time.monotonic()))
-        with self._lock:
-            # wait() observes Future completion before done callbacks necessarily
-            # finish; count state, not callback bookkeeping, to avoid false timeouts.
-            pending_futures = {
-                future for future in self._futures if not future.done()
-            }
-            self._futures.intersection_update(pending_futures)
-            pending = len(pending_futures)
-        if pending:
-            logger.error(
-                "Background task shutdown incomplete | pending_futures=%s",
-                pending,
-            )
-            return False
-        return True
+
+        while True:
+            with self._lock:
+                # A service may register a Future that was submitted just before
+                # shutdown after the previous wait snapshot was taken. Re-snapshot
+                # until no tracked work remains or the shared deadline expires.
+                pending_futures = tuple(
+                    future for future in self._futures if not future.done()
+                )
+                self._futures.intersection_update(pending_futures)
+            if not pending_futures:
+                return True
+
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0:
+                logger.error(
+                    "Background task shutdown incomplete | pending_futures=%s",
+                    len(pending_futures),
+                )
+                return False
+            wait(pending_futures, timeout=remaining)
 
     def shutdown(self, timeout: float) -> bool:
         """Stop admission, cancel queued work, and wait within one time budget."""

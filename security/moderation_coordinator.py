@@ -8,11 +8,16 @@ from collections import OrderedDict
 from datetime import datetime
 from threading import Lock
 from time import monotonic
+from typing import Any
 
 from telebot import types
 
 import config
-from core.request_context import defer_until_after_handler, mark_request_rejected, trace_id_var
+from core.request_context import (
+    defer_until_after_handler,
+    mark_request_rejected,
+    trace_id_var,
+)
 from security.request_guard import GuardDecision
 
 
@@ -52,8 +57,8 @@ _CATEGORY_LABELS = {
     "voice": "голосовых сообщений",
     "photo": "фото-запросов",
     "sticker": "стикеров",
-    "music": "музыкальных запросов",
-    "music_search": "поисковых запросов музыки",
+    "music": "музыкальных действий",
+    "music_search": "поисков музыки",
     "overall": "всех входящих сообщений",
     "start": "команды /start и запуска меню",
     "help": "команды /help и помощи",
@@ -95,7 +100,17 @@ class ModerationCoordinator:
         self._warning_lock = Lock()
         self._last_warning_at: OrderedDict[tuple[int, str], float] = OrderedDict()
         self._warning_events: OrderedDict[tuple[int, str], float] = OrderedDict()
-        self._last_rejection_notice_at: OrderedDict[tuple[int, str], float] = OrderedDict()
+        self._last_rejection_notice_at: OrderedDict[tuple[int, str], float] = (
+            OrderedDict()
+        )
+
+    def check_access_fast(self, update) -> dict | None:
+        """Check bans and active mutes without writes before subscription API calls."""
+        actor = getattr(update, "from_user", None)
+        actor_id = getattr(actor, "id", None)
+        if not _valid_user_id(actor_id) or actor_id in config.ADMIN_IDS:
+            return None
+        return self.repository.check_access_fast(actor_id)
 
     def admit_update(self, update, request_guard) -> bool:
         """Выполняется один раз на внешней границе обработки сообщений и callback."""
@@ -112,11 +127,14 @@ class ModerationCoordinator:
         actor_id = getattr(actor, "id", None)
         chat = (
             getattr(getattr(update, "message", None), "chat", None)
-            if is_callback else getattr(update, "chat", None)
+            if is_callback
+            else getattr(update, "chat", None)
         )
         chat_id = getattr(chat, "id", None)
-        message_id = getattr(update, "message_id", None) if is_message else getattr(
-            getattr(update, "message", None), "message_id", None
+        message_id = (
+            getattr(update, "message_id", None)
+            if is_message
+            else getattr(getattr(update, "message", None), "message_id", None)
         )
         valid_chat_id = (
             isinstance(chat_id, int) and not isinstance(chat_id, bool) and chat_id != 0
@@ -126,9 +144,8 @@ class ModerationCoordinator:
             and not isinstance(message_id, bool)
             and message_id > 0
         )
-        valid_callback_id = (
-            isinstance(getattr(update, "id", None), str)
-            and bool(getattr(update, "id", "").strip())
+        valid_callback_id = isinstance(getattr(update, "id", None), str) and bool(
+            getattr(update, "id", "").strip()
         )
         if (
             not _valid_user_id(actor_id)
@@ -157,10 +174,12 @@ class ModerationCoordinator:
                 last_name=getattr(actor, "last_name", None),
             )
         except Exception:
-            logger.exception("moderation.first_seen_registration_failed | user_id=%s", actor_id)
+            logger.exception(
+                "moderation.first_seen_registration_failed"
+            )
 
-        # Администраторы получают те же предупреждения о порогах, но обходят отказы
-        # по категориям и действиям, а также автоматические муты.
+        # Администраторы обходят отказы по категориям и действиям,
+        # а также автоматические муты, но получают общее предупреждение 8/11.
         if actor_id in config.ADMIN_IDS:
             total_decision = request_guard.try_acquire_total(
                 actor_id,
@@ -183,20 +202,40 @@ class ModerationCoordinator:
                     **profile,
                 )
                 event_key = (
-                    f"callback:{update.id}" if is_callback
+                    f"callback:{update.id}"
+                    if is_callback
                     else f"message:{chat_id}:{message_id}"
                 )
                 self.repository.record_user_event(actor_id, event_key=event_key)
                 action = self._classify_action(update, is_callback=is_callback)
                 category_policy = {
-                    "text": (5, 5),
-                    "photo": (3, 3),
-                    "voice": (5, 5),
-                    "sticker": (6, 6),
+                    "text": (
+                        config.REQUEST_GUARD_TEXT_RPM,
+                        config.REQUEST_GUARD_TEXT_RPM,
+                    ),
+                    "photo": (
+                        config.REQUEST_GUARD_PHOTO_RPM,
+                        config.REQUEST_GUARD_PHOTO_RPM,
+                    ),
+                    "voice": (
+                        config.REQUEST_GUARD_VOICE_RPM,
+                        config.REQUEST_GUARD_VOICE_RPM,
+                    ),
+                    "sticker": (
+                        config.REQUEST_GUARD_STICKER_RPM,
+                        config.REQUEST_GUARD_STICKER_RPM,
+                    ),
                 }
                 category_entry = (
                     category_policy.get(content_type)
-                    if is_message and not (content_type == "text" and action is not None)
+                    if is_message
+                    and not (
+                        content_type == "text"
+                        and (
+                            action is not None
+                            or self._is_music_search_entry(update)
+                        )
+                    )
                     else None
                 )
                 if category_entry is not None:
@@ -211,25 +250,36 @@ class ModerationCoordinator:
                     )
                     if category_result.get("warning"):
                         self.handle_limit_warning(
-                            actor_id, content_type, category_result["count_60s"],
-                            category_limit, chat_id,
+                            actor_id,
+                            content_type,
+                            category_result["count_60s"],
+                            category_limit,
+                            chat_id,
                             category_result.get("retry_after"),
                         )
                 if action is not None:
                     action_name, action_limit = action
                     result = self.repository.record_activity(
-                        actor_id, action=action_name, limit=action_limit, **profile,
+                        actor_id,
+                        action=action_name,
+                        limit=action_limit,
+                        **profile,
                     )
                     warning_at = self._action_warning_threshold(action_name)
                     if result["count_60s"] == warning_at:
                         self._send_action_warning(
-                            actor_id, chat_id, action_name,
-                            result["count_60s"], action_limit,
+                            actor_id,
+                            chat_id,
+                            action_name,
+                            result["count_60s"],
+                            action_limit,
                             result.get("retry_after"),
                         )
             except Exception:
                 # Сбой мониторинга не должен мешать администратору пользоваться ботом.
-                logger.exception("moderation.admin_activity_record_failed | user_id=%s", actor_id)
+                logger.exception(
+                    "moderation.admin_activity_record_failed"
+                )
             return True
 
         try:
@@ -241,7 +291,7 @@ class ModerationCoordinator:
                 count_muted_attempt=False,
             )
         except Exception:
-            logger.exception("moderation.access_check_failed | user_id=%s", actor_id)
+            logger.exception("moderation.access_check_failed")
             return False
 
         if access["status"] == "blocked":
@@ -249,7 +299,10 @@ class ModerationCoordinator:
                 try:
                     self.bot.answer_callback_query(update.id)
                 except Exception:
-                    logger.debug("Не удалось закрыть callback заблокированного пользователя.", exc_info=True)
+                    logger.debug(
+                        "Не удалось закрыть callback заблокированного пользователя.",
+                        exc_info=True,
+                    )
             return False
 
         # SQLite — единственный общий источник счётчиков для обычных пользователей.
@@ -261,40 +314,63 @@ class ModerationCoordinator:
         first_name = getattr(actor, "first_name", None)
         last_name = getattr(actor, "last_name", None)
         attempt_key = (
-            f"callback:{update.id}" if is_callback
+            f"callback:{update.id}"
+            if is_callback
             else f"message:{chat_id}:{message_id}"
         )
         try:
             attempt = self.repository.record_incoming_attempt(
-                actor_id, attempt_key=attempt_key, username=username,
-                first_name=first_name, last_name=last_name,
+                actor_id,
+                attempt_key=attempt_key,
+                username=username,
+                first_name=first_name,
+                last_name=last_name,
                 activity_action=f"message:{content_type}" if content_type else None,
             )
         except Exception:
-            logger.exception("moderation.attempt_record_failed | user_id=%s", actor_id)
+            logger.exception("moderation.attempt_record_failed")
             return False
 
         attempt_status = attempt.get("status")
-        if attempt_status in {"short_muted", "long_muted"}:
-            self._send_mute_notice(chat_id or actor_id, attempt)
+        if attempt_status in {"short_muted", "long_muted", "muted"}:
+            action_result = None
+            if attempt.get("mute_seconds") == 60:
+                action = self._classify_action(update, is_callback=is_callback)
+                if action is not None:
+                    action_result = self._record_action(
+                        actor_id,
+                        chat_id,
+                        action,
+                        username,
+                        first_name,
+                        last_name,
+                        notify_mute=False,
+                        count_muted_attempt=False,
+                    )
+            if (
+                isinstance(action_result, dict)
+                and action_result.get("status") == "long_muted"
+            ):
+                self._send_mute_notice(chat_id or actor_id, action_result)
+            elif attempt_status in {"short_muted", "long_muted"}:
+                self._send_mute_notice(chat_id or actor_id, attempt)
             if attempt.get("notify_admins"):
                 self._notify_admins(actor_id, attempt)
-            return False
-        if attempt_status == "muted":
-            # Уже действующий длительный мут подавляет повторные уведомления и санкции.
-            # Callback-запросы закрываются без дополнительного сообщения пользователю.
             if is_callback:
                 try:
                     self.bot.answer_callback_query(update.id)
                 except Exception:
-                    logger.debug("Не удалось закрыть callback пользователя под мутом.", exc_info=True)
+                    logger.debug(
+                        "Не удалось закрыть callback пользователя под мутом.",
+                        exc_info=True,
+                    )
             return False
-        if attempt_status == "warn_8":
+        if attempt_status == "warn_8" and actor_id not in config.ADMIN_IDS:
             self.handle_limit_warning(
                 actor_id,
                 "overall",
                 int(attempt.get("count_60s", 0)),
-                10,
+                11,
                 chat_id,
             )
         if attempt_status in {"muted", "duplicate"} or access["status"] == "muted":
@@ -302,7 +378,10 @@ class ModerationCoordinator:
                 try:
                     self.bot.answer_callback_query(update.id)
                 except Exception:
-                    logger.debug("Не удалось закрыть callback пользователя под мутом.", exc_info=True)
+                    logger.debug(
+                        "Не удалось закрыть callback пользователя под мутом.",
+                        exc_info=True,
+                    )
             return False
 
         action = self._classify_action(update, is_callback=is_callback)
@@ -310,17 +389,31 @@ class ModerationCoordinator:
         # Бюджеты категорий контента сохраняются в SQLite и привязаны только к Telegram ID.
         # Команды используют отдельный бюджет действий и не расходуют лимит обычного текста.
         category_policy = {
-            "text": (5, 5),
-            "photo": (3, 3),
-            "voice": (5, 5),
-            "sticker": (6, 6),
+            "text": (
+                config.REQUEST_GUARD_TEXT_RPM,
+                config.REQUEST_GUARD_TEXT_RPM,
+            ),
+            "photo": (
+                config.REQUEST_GUARD_PHOTO_RPM,
+                config.REQUEST_GUARD_PHOTO_RPM,
+            ),
+            "voice": (
+                config.REQUEST_GUARD_VOICE_RPM,
+                config.REQUEST_GUARD_VOICE_RPM,
+            ),
+            "sticker": (
+                config.REQUEST_GUARD_STICKER_RPM,
+                config.REQUEST_GUARD_STICKER_RPM,
+            ),
         }
+        # Text admission is deferred to the handler, where an active music
+        # mode or AI classification can charge the correct category exactly once.
         category_policy_entry = (
             category_policy.get(content_type)
-            if is_message and not (content_type == "text" and action is not None)
+            if is_message and content_type != "text"
             else None
         )
-        category_warning_sent = attempt_status == "warn_8"
+        category_warning_sent = False
         if category_policy_entry is not None:
             category_limit, category_warning_at = category_policy_entry
             try:
@@ -336,8 +429,8 @@ class ModerationCoordinator:
                 )
             except Exception:
                 logger.exception(
-                    "moderation.category_counter_failed | user_id=%s category=%s",
-                    actor_id, content_type,
+                    "moderation.category_counter_failed | category=%s",
+                    content_type,
                 )
                 return False
             if category_result.get("status") in {"short_muted", "long_muted"}:
@@ -348,14 +441,22 @@ class ModerationCoordinator:
                 return False
             if category_result.get("warning") and not category_warning_sent:
                 self.handle_limit_warning(
-                    actor_id, content_type, category_result["count_60s"],
-                    category_limit, chat_id,
+                    actor_id,
+                    content_type,
+                    category_result["count_60s"],
+                    category_limit,
+                    chat_id,
                 )
 
         if is_callback:
             if action is not None:
                 allowed = self._admit_action(
-                    actor_id, chat_id, action, username, first_name, last_name,
+                    actor_id,
+                    chat_id,
+                    action,
+                    username,
+                    first_name,
+                    last_name,
                     suppress_warning=category_warning_sent,
                 )
                 if allowed and is_new_user:
@@ -367,7 +468,12 @@ class ModerationCoordinator:
 
         if action is not None:
             allowed = self._admit_action(
-                actor_id, chat_id, action, username, first_name, last_name,
+                actor_id,
+                chat_id,
+                action,
+                username,
+                first_name,
+                last_name,
                 suppress_warning=category_warning_sent,
             )
             if allowed and is_new_user:
@@ -382,12 +488,17 @@ class ModerationCoordinator:
         if not config.ADMIN_CHAT_ID:
             return
         user_id = getattr(actor, "id", 0)
-        name = " ".join(
-            value for value in (
-                getattr(actor, "first_name", None),
-                getattr(actor, "last_name", None),
-            ) if isinstance(value, str) and value.strip()
-        ) or "Без имени"
+        name = (
+            " ".join(
+                value
+                for value in (
+                    getattr(actor, "first_name", None),
+                    getattr(actor, "last_name", None),
+                )
+                if isinstance(value, str) and value.strip()
+            )
+            or "Без имени"
+        )
         username = getattr(actor, "username", None)
         username_text = f"@{username}" if username else "не указан"
         chat_type = getattr(chat, "type", "unknown")
@@ -398,8 +509,12 @@ class ModerationCoordinator:
         )
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(
-            types.InlineKeyboardButton("👤 Карточка", callback_data=f"nvadmin:user:{user_id}"),
-            types.InlineKeyboardButton("🚫 Заблокировать", callback_data=f"nvmod:block:{user_id}"),
+            types.InlineKeyboardButton(
+                "👤 Карточка", callback_data=f"nvadmin:user:{user_id}"
+            ),
+            types.InlineKeyboardButton(
+                "🚫 Заблокировать", callback_data=f"nvmod:block:{user_id}"
+            ),
         )
         try:
             self.bot.send_message(
@@ -415,20 +530,41 @@ class ModerationCoordinator:
                 reply_markup=markup,
             )
         except Exception:
-            logger.exception("moderation.new_user_notification_failed | user_id=%s", user_id)
+            logger.exception(
+                "moderation.new_user_notification_failed"
+            )
+
+    @staticmethod
+    def _is_music_search_entry(update) -> bool:
+        text = getattr(update, "text", None)
+        return isinstance(text, str) and text.strip() in {
+            "Поиск музыки",
+            "Музыка",
+            "Музыка 🎵",
+        }
 
     @staticmethod
     def _classify_action(update, *, is_callback: bool) -> tuple[str, int] | None:
         # Музыкальными действиями считаются только входы через команды и меню.
         # Внутренние callback музыкального сценария в этот счётчик не входят.
         if is_callback:
+            callback_data = getattr(update, "data", None)
+            if isinstance(callback_data, str) and (
+                callback_data == "music:menu"
+                or callback_data.startswith("music:menu:")
+            ):
+                return ("music_action", 8)
             return None
 
         text = getattr(update, "text", None)
         if not isinstance(text, str):
             return None
         stripped = text.strip()
-        command = stripped.split(maxsplit=1)[0].split("@", 1)[0].lower() if stripped.startswith("/") else None
+        command = (
+            stripped.split(maxsplit=1)[0].split("@", 1)[0].lower()
+            if stripped.startswith("/")
+            else None
+        )
         if command == "/start":
             return ("start", 3)
         if command == "/help":
@@ -440,13 +576,19 @@ class ModerationCoordinator:
         if command == "/cancel":
             return ("cancel", 8)
         buttons = {
+            "Возможности": ("help", 3),
+            "Что я умею": ("help", 3),
             "✨ Возможности": ("help", 3),
             "⚡ Что я умею": ("help", 3),
             "Помощь": ("help", 3),
+            "Очистить историю": ("reset", 3),
             "🧹 Очистить историю": ("reset", 3),
             "Сбросить память": ("reset", 3),
+            "Пошутить": ("random_joke", 8),
+            "Случайная шутка": ("random_joke", 8),
             "😄 Пошутить": ("random_joke", 8),
             "😄 Случайная шутка": ("random_joke", 8),
+            "Топ треков": ("music_action", 8),
         }
         return buttons.get(stripped)
 
@@ -462,7 +604,12 @@ class ModerationCoordinator:
         }.get(category, 1)
 
     def _send_action_warning(
-        self, user_id, chat_id, category, count, limit,
+        self,
+        user_id,
+        chat_id,
+        category,
+        count,
+        limit,
         retry_after: float | None = None,
     ) -> None:
         target_chat_id = chat_id or user_id
@@ -472,8 +619,8 @@ class ModerationCoordinator:
             return
         labels = {
             "start": "/start",
-            "help": "/help и «Что я умею»",
-            "music_action": "/music и /top-10",
+            "help": "/help, «Возможности» и «Что я умею»",
+            "music_action": "/music, /top-10 и «Топ треков»",
             "reset": "/reset и «Очистить историю»",
             "cancel": "/cancel",
             "random_joke": "случайной шутки",
@@ -495,54 +642,104 @@ class ModerationCoordinator:
             f"Вы использовали {count} из {limit} вызовов: {labels.get(category, category)} за минуту.\n"
             f"{next_step}\n\n"
             + (
-                f"🕒 До сброса счётчика: ~{_format_delay(retry_after)} "
-                "(окно 60 сек.)"
+                f"🕒 До сброса счётчика: ~{_format_delay(retry_after)} (окно 60 сек.)"
                 if retry_after is not None and retry_after > 0
                 else "🕒 Период учёта: 60 секунд"
             )
         )
         defer_until_after_handler(
-            lambda: self.bot.send_message(target_chat_id, warning)
+            lambda: self.bot.send_message(target_chat_id, warning),
+            preserve_on_rejection=True,
         )
 
-    def _admit_action(
-        self, user_id, chat_id, action, username, first_name, last_name,
-        *, suppress_warning: bool = False,
-    ) -> bool:
+    def _record_action(
+        self,
+        user_id,
+        chat_id,
+        action,
+        username,
+        first_name,
+        last_name,
+        *,
+        suppress_warning: bool = False,
+        notify_mute: bool = True,
+        count_muted_attempt: bool = True,
+    ) -> dict[str, Any] | None:
         category, limit = action
         try:
-            result = self.repository.record_activity(
-                user_id, action=category, limit=limit,
-                warning_at=self._action_warning_threshold(category),
-                enforce_mute=True,
-                username=username, first_name=first_name, last_name=last_name,
-            )
+            record_kwargs = {
+                "action": category,
+                "limit": limit,
+                "warning_at": self._action_warning_threshold(category),
+                "enforce_mute": True,
+                "username": username,
+                "first_name": first_name,
+                "last_name": last_name,
+            }
+            if not count_muted_attempt:
+                record_kwargs["count_muted_attempt"] = False
+            result = self.repository.record_activity(user_id, **record_kwargs)
         except Exception:
-            logger.exception("moderation.action_counter_failed | user_id=%s action=%s", user_id, category)
-            return False
+            logger.exception(
+                "moderation.action_counter_failed | action=%s",
+                category,
+            )
+            return None
 
         if result.get("status") in {"short_muted", "long_muted"}:
-            self._send_mute_notice(chat_id or user_id, result)
-            return False
+            if notify_mute:
+                self._send_mute_notice(chat_id or user_id, result)
+            return result
         if result.get("status") == "muted":
-            return False
+            return result
         if result.get("warning") and not suppress_warning:
             self._send_action_warning(
-                user_id, chat_id, category, result["count_60s"], limit,
+                user_id,
+                chat_id,
+                category,
+                result["count_60s"],
+                limit,
                 result.get("retry_after"),
             )
         if not result["allowed"]:
-            decision = GuardDecision(False, "action_rate_limit", result.get("retry_after", 60.0), category=category, chat_id=chat_id)
+            decision = GuardDecision(
+                False,
+                "action_rate_limit",
+                result.get("retry_after", 60.0),
+                category=category,
+                chat_id=chat_id,
+            )
             self.handle_rejection(user_id, decision, limit)
-            return False
-        return True
+        return result
+
+    def _admit_action(
+        self,
+        user_id,
+        chat_id,
+        action,
+        username,
+        first_name,
+        last_name,
+        *,
+        suppress_warning: bool = False,
+    ) -> bool:
+        result = self._record_action(
+            user_id,
+            chat_id,
+            action,
+            username,
+            first_name,
+            last_name,
+            suppress_warning=suppress_warning,
+        )
+        return bool(result and result.get("allowed"))
 
     def _claim_warning_slot(self, user_id: int, category: str) -> bool:
         now = monotonic()
         # Для предупреждений каждой категории действует отдельный минутный интервал.
         key = (user_id, category)
         trace_id = trace_id_var.get()
-        event_key = (user_id, trace_id) if trace_id != "-" else None
+        event_key = (user_id, f"{trace_id}:{category}") if trace_id != "-" else None
         with self._warning_lock:
             _prune_timed_cache(self._last_warning_at, now, ttl=120)
             _prune_timed_cache(self._warning_events, now, ttl=120)
@@ -583,21 +780,17 @@ class ModerationCoordinator:
             "text": "текстовых сообщений",
             "photo": "фотографий",
             "voice": "голосовых сообщений",
-            "music": "музыкальных запросов",
-            "music_search": "поисковых запросов музыки",
+            "music": "музыкальных действий",
+            "music_search": "поисков музыки",
             "sticker": "стикеров",
-            "overall": "запросов",
+            "overall": "входящих обновлений",
         }
         label = labels.get(category, "запросов этой категории")
-        if category == "overall":
-            allowed_updates = max(1, limit - 1)
-            detail = f"Вы использовали {count} из {allowed_updates} доступных входящих обновлений за последнюю минуту."
-        else:
-            detail = f"Вы использовали {count} из {limit} доступных {label} за минуту."
+        detail = f"Использовано {count} из {limit} для {label} за последние 60 секунд."
         if category == "overall":
             next_step = (
-                "10-е обновление приведёт к ограничению на 1 минуту. "
-                "Следующая попытка во время этого ограничения усилит его до 5 минут."
+                "10-е обновление приведёт к ограничению на 1 минуту, "
+                "а 11-е — к ограничению на 5 минут."
             )
         elif count < limit:
             remaining = limit - count
@@ -608,25 +801,16 @@ class ModerationCoordinator:
                 f"{rejected_number}-й запрос приведёт к ограничению на 1 минуту."
             )
         else:
-            next_step = (
-                "Лимит исчерпан. Следующий запрос приведёт к ограничению на 1 минуту; "
-                "повторная попытка во время него усилит ограничение до 5 минут."
-            )
+            next_step = "Лимит достигнут. Следующая попытка приведёт к временному ограничению."
         period_text = (
-            f"🕒 До сброса счётчика: ~{_format_delay(retry_after)} "
-            "(окно 60 сек.)"
+            f"🕒 До сброса счётчика: ~{_format_delay(retry_after)} (окно 60 сек.)"
             if retry_after is not None and retry_after > 0
             else "🕒 Период учёта: 60 секунд"
         )
-        warning = (
-            "⚠️ ПРЕДУПРЕЖДЕНИЕ О ЛИМИТЕ\n\n"
-            f"{detail}\n"
-            f"{next_step}\n\n"
-            f"{period_text}"
-        )
+        warning = f"⚠️ ПРЕДУПРЕЖДЕНИЕ О ЛИМИТЕ\n\n{detail}\n{next_step}\n\n{period_text}"
         defer_until_after_handler(
             lambda: self.bot.send_message(target_chat_id, warning),
-            preserve_on_rejection=category == "overall",
+            preserve_on_rejection=True,
         )
 
     def _claim_rejection_notice_slot(self, user_id: int, category: str) -> bool:
@@ -674,7 +858,12 @@ class ModerationCoordinator:
             # Это короткая защита от всплеска запросов, а не исчерпанная RPM-квота.
             # Отклоняем запрос без уведомления, чтобы не показывать вводящее в заблуждение «лимит: 0».
             return True
-        if reason in {"rate_limit", "action_rate_limit", "category_cooldown", "global_rate_limit"}:
+        if reason in {
+            "rate_limit",
+            "action_rate_limit",
+            "category_cooldown",
+            "global_rate_limit",
+        }:
             if not self._claim_rejection_notice_slot(user_id, category):
                 return True
 
@@ -731,49 +920,84 @@ class ModerationCoordinator:
             action_labels = {
                 "start": "/start",
                 "help": "/help и «Что я умею»",
-                "music_action": "/music и /top-10",
+                "music_action": "/music, /top-10 и «Топ треков»",
                 "reset": "/reset и «Очистить историю»",
                 "cancel": "/cancel",
-                "random_joke": "«Случайная шутка»",
+                "random_joke": "«Пошутить» и «Случайная шутка»",
                 "text": "текстовых сообщений",
                 "photo": "фотографий",
                 "voice": "голосовых сообщений",
                 "sticker": "стикеров",
-                "music": "музыкальных запросов",
-                "music_search": "поисковых запросов музыки",
+                "music": "музыкальных действий",
+                "music_search": "поисков музыки",
                 "overall": "входящих обновлений",
             }
-            if result.get("escalated"):
-                reason = "Повторная попытка поступила во время предыдущего минутного ограничения."
-            elif limit is not None and count is not None:
+            if limit is not None and count is not None:
                 reason = (
-                    f"Превышен лимит: <b>{count} из {limit}</b> "
+                    f"Использовано <b>{count} из {limit}</b> "
                     f"для {action_labels.get(category, 'запросов')} за последние 60 секунд."
                 )
+                if result.get("escalated"):
+                    reason += " Ограничение повышено по счётчику попыток."
             else:
-                reason = "Превышено допустимое количество запросов за последние 60 секунд."
+                reason = (
+                    "Превышено допустимое количество запросов за последние 60 секунд."
+                )
             message = (
-                "⛔ <b>ВРЕМЕННОЕ ОГРАНИЧЕНИЕ ДОСТУПА К NEUROVIA</b>\n\n"
+                "⏸️ <b>Небольшая пауза в работе с Neurovia</b>\n\n"
                 f"{reason}\n\n"
                 f"Доступ к боту ограничен на <b>{duration}</b>.\n\n"
                 f"🕒 Оставшееся время: <b>{remaining}</b>\n"
                 f"📅 Окончание ограничения: <b>{until_label}</b>\n\n"
                 "Во время ограничения сообщения и действия не обрабатываются."
             )
-            self.bot.send_message(chat_id, message, parse_mode="HTML")
+            defer_until_after_handler(
+                lambda: self.bot.send_message(
+                    chat_id,
+                    message,
+                    parse_mode="HTML",
+                ),
+                preserve_on_rejection=True,
+            )
         except Exception:
-            logger.exception("moderation.mute_notice_failed | chat_id=%s", chat_id)
+            logger.exception("moderation.mute_notice_failed")
 
-    def _send_first_warning(self, chat_id, decision, category: str, *, escalation: bool = False, action_limit: int | None = None) -> None:
+    def _send_first_warning(
+        self,
+        chat_id,
+        decision,
+        category: str,
+        *,
+        escalation: bool = False,
+        action_limit: int | None = None,
+    ) -> None:
         if chat_id in config.SILENT_CHAT_IDS:
             return
         reason = getattr(decision, "reason", None)
         retry_after = getattr(decision, "retry_after", 0.0) or 0.0
+        if reason in {
+            "user_concurrency_limit",
+            "global_concurrency_limit",
+            "capacity_unavailable",
+        }:
+            try:
+                defer_until_after_handler(
+                    lambda: self.bot.send_message(
+                        chat_id,
+                        "Сейчас обрабатывается слишком много запросов, попробуй через пару секунд.",
+                    ),
+                    preserve_on_rejection=True,
+                )
+            except Exception:
+                logger.exception("moderation.warning_delivery_failed")
+            return
         if reason == "global_rate_limit":
             limit = config.REQUEST_GUARD_TOTAL_RPM
             label = "всех запросов к Neurovia"
         elif reason == "rate_limit":
-            limit = _CATEGORY_LIMITS.get(category, config.REQUEST_GUARD_REQUESTS_PER_MINUTE)
+            limit = _CATEGORY_LIMITS.get(
+                category, config.REQUEST_GUARD_REQUESTS_PER_MINUTE
+            )
             label = _CATEGORY_LABELS.get(category, "запросов")
         elif reason == "action_rate_limit":
             limit = action_limit or 0
@@ -782,34 +1006,62 @@ class ModerationCoordinator:
             limit = 0
             label = "стикеров (минимальный интервал между отправками)"
         elif reason == "message_too_long":
-            self.bot.send_message(chat_id, "Сообщение слишком длинное. Сократи его и попробуй снова.")
+            self.bot.send_message(
+                chat_id, "Сообщение слишком длинное. Сократи его и попробуй снова."
+            )
             return
         else:
             limit = 0
             label = "запросов"
+        count = getattr(decision, "limit_count", None)
+        limit = getattr(decision, "limit_value", None) or limit
         if reason == "category_cooldown" and category == "sticker":
-            detail = "Стикеры можно отправлять не чаще одного раза в 3 секунды."
+            count = 1
+            limit = 1
+            detail = (
+                "Использовано 1 из 1 попыток отправки стикеров. "
+                "Стикеры можно отправлять не чаще одного раза в 3 секунды."
+            )
         else:
-            detail = f"Лимит: {limit} для {label} за 60 секунд."
+            count = count if count is not None else limit
+            detail = f"Использовано {count} из {limit} для {label} за последние 60 секунд."
         text = (
-            "⛔ ЛИМИТ ЗАПРОСОВ ИСЧЕРПАН\n\n"
+            "Сейчас лимит достигнут.\n\n"
             f"{detail}\n"
-            f"Повторить попытку можно через {_format_delay(retry_after)}."
+            f"Попробуй снова примерно через {_format_delay(retry_after)}."
         )
         try:
-            self.bot.send_message(chat_id, text)
+            defer_until_after_handler(
+                lambda: self.bot.send_message(chat_id, text),
+                preserve_on_rejection=True,
+            )
         except Exception:
-            logger.exception("moderation.warning_delivery_failed | chat_id=%s", chat_id)
+            logger.exception("moderation.warning_delivery_failed")
 
     def _notify_admins(self, user_id: int, result: dict) -> None:
         if not config.ADMIN_CHAT_ID:
-            logger.warning("moderation.admin_alert_skipped | reason=admin_chat_not_configured user_id=%s", user_id)
+            logger.warning(
+                "moderation.admin_alert_skipped | reason=admin_chat_not_configured",
+            )
             return
         username = result.get("username")
         user_label = f"@{html.escape(username)}" if username else "не указан"
-        display_name = " ".join(part for part in (result.get("first_name"), result.get("last_name")) if part) or "нет ника"
+        display_name = (
+            " ".join(
+                part
+                for part in (result.get("first_name"), result.get("last_name"))
+                if part
+            )
+            or "нет ника"
+        )
         category_counts = result.get("category_counts") or {}
-        category_summary = ", ".join(f"{html.escape(str(key))}: {value}" for key, value in sorted(category_counts.items())) or "нет данных"
+        category_summary = (
+            ", ".join(
+                f"{html.escape(str(key))}: {value}"
+                for key, value in sorted(category_counts.items())
+            )
+            or "нет данных"
+        )
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(
             types.InlineKeyboardButton(
@@ -849,4 +1101,6 @@ class ModerationCoordinator:
                 reply_markup=markup,
             )
         except Exception:
-            logger.exception("moderation.admin_alert_delivery_failed | user_id=%s", user_id)
+            logger.exception(
+                "moderation.admin_alert_delivery_failed"
+            )

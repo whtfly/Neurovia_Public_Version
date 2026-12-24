@@ -60,7 +60,9 @@ def _telegram_retry_after(exc: Exception) -> float | None:
         return None
     result = getattr(exc, "result_json", None)
     parameters = result.get("parameters") if isinstance(result, dict) else None
-    retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
+    retry_after = (
+        parameters.get("retry_after") if isinstance(parameters, dict) else None
+    )
     try:
         delay = float(retry_after)
     except (TypeError, ValueError):
@@ -68,9 +70,11 @@ def _telegram_retry_after(exc: Exception) -> float | None:
     return max(0.1, delay)
 
 
-def _send_with_rate_limit_retry(send, *args, **kwargs):
-    """Retry only Telegram 429 responses; never replay ambiguous transport failures."""
+def _send_with_rate_limit_retry(send, *args, stop_event=None, **kwargs):
+    """Retry Telegram 429 responses with an interruptible shutdown-aware wait."""
     for attempt in range(TELEGRAM_429_MAX_RETRIES + 1):
+        if stop_event is not None and stop_event.is_set():
+            return None
         try:
             return send(*args, **kwargs)
         except Exception as exc:
@@ -83,7 +87,11 @@ def _send_with_rate_limit_retry(send, *args, **kwargs):
                 TELEGRAM_429_MAX_RETRIES,
                 retry_after,
             )
-            time.sleep(retry_after)
+            if stop_event is not None:
+                if stop_event.wait(retry_after):
+                    return None
+            else:
+                time.sleep(retry_after)
 
 
 class TelegramDeliveryError(RuntimeError):
@@ -201,7 +209,9 @@ def split_plain_text(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
             end += 1
 
         if end == start:
-            raise ValueError("A single Unicode grapheme exceeds Telegram's message limit")
+            raise ValueError(
+                "A single Unicode grapheme exceeds Telegram's message limit"
+            )
 
         split_at = last_boundary if last_boundary and last_boundary > start else end
         result.append("".join(clusters[start:split_at]))
@@ -294,7 +304,9 @@ def _split_html(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
                 if visible_units + piece_units > limit and visible_units:
                     flush()
                 if piece_units > limit:
-                    raise ValueError("A single HTML entity exceeds Telegram's message limit")
+                    raise ValueError(
+                        "A single HTML entity exceeds Telegram's message limit"
+                    )
                 current += raw_piece
                 visible_units += piece_units
                 # Prefer a nearby word boundary before the hard ceiling. If a
@@ -393,7 +405,9 @@ def install_message_safety(bot) -> None:
             if entities is None and len(args) > 1:
                 entities = args[1]
             if len(chunks) > 1 and entities:
-                raise ValueError("Telegram entities cannot be reused across split messages")
+                raise ValueError(
+                    "Telegram entities cannot be reused across split messages"
+                )
             if len(chunks) == 1:
                 return _send_with_rate_limit_retry(
                     original_send, chat_id, chunks[0], *args, **kwargs
@@ -451,18 +465,37 @@ def install_message_safety(bot) -> None:
             if entities is None and len(args) > 4:
                 entities = args[4]
             if len(chunks) > 1 and entities:
-                raise ValueError("Telegram entities cannot be reused across split edits")
+                raise ValueError(
+                    "Telegram entities cannot be reused across split edits"
+                )
             if len(chunks) == 1:
                 return original_edit(text, *args, **kwargs)
 
             edit_kwargs = dict(kwargs)
             markup = edit_kwargs.pop("reply_markup", None)
-            edited = original_edit(chunks[0], *args, reply_markup=None, **edit_kwargs)
+            try:
+                edited = original_edit(
+                    chunks[0], *args, reply_markup=None, **edit_kwargs
+                )
+            except Exception as edit_exc:
+                description = str(getattr(edit_exc, "description", edit_exc)).casefold()
+                if "message is not modified" not in description:
+                    raise
+                # The first chunk is already present. It is a successful no-op,
+                # not a reason to drop the remaining chunks of the response.
+                logger.debug(
+                    "telegram.delivery.edit_skipped | reason=message_not_modified chat=%s",
+                    chat_id,
+                )
+                edited = False
+
             for index, chunk in enumerate(chunks[1:], start=1):
                 send_kwargs = {"parse_mode": parse_mode}
                 if index == len(chunks) - 1:
                     send_kwargs["reply_markup"] = markup
-                original_send(chat_id, chunk, **send_kwargs)
+                _send_with_rate_limit_retry(
+                    original_send, chat_id, chunk, **send_kwargs
+                )
             return edited
         except Exception as exc:
             description = str(getattr(exc, "description", exc)).casefold()

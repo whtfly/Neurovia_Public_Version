@@ -1,8 +1,13 @@
 """Отслеживает состояние сетевого соединения Telegram long polling."""
 
 import logging
+import re
+from collections import OrderedDict
+from dataclasses import dataclass
 
 import requests
+
+from core.privacy import sanitize_sensitive_text
 
 
 logger = logging.getLogger("neurovia.telegram_connection")
@@ -45,15 +50,92 @@ def _find_network_error(error: Exception) -> Exception | None:
             continue
         visited.add(id(current))
 
-        if isinstance(current, (requests.exceptions.RequestException, OSError, TimeoutError)):
+        if isinstance(
+            current, (requests.exceptions.RequestException, OSError, TimeoutError)
+        ):
             return current
 
-        for attribute in ("__cause__", "__context__", "original_error", "error", "result"):
+        for attribute in (
+            "__cause__",
+            "__context__",
+            "original_error",
+            "error",
+            "result",
+        ):
             nested = getattr(current, attribute, None)
             if isinstance(nested, BaseException):
                 pending.append(nested)
 
     return None
+
+
+def sanitize_telegram_error(error: BaseException | str) -> str:
+    """Return a Telegram error description without credentials or volatile addresses."""
+    text = str(error)
+    # Some test doubles and third-party wrappers use non-standard token lengths.
+    text = re.sub(r"(?i)(/bot)[^/\s?#]+", r"\1***:REDACTED", text)
+    text = sanitize_sensitive_text(text)
+    return re.sub(r"0x[0-9a-fA-F]+", "0x<address>", text)
+
+
+@dataclass(frozen=True, slots=True)
+class FailureEvent:
+    """Immutable description of one retry failure."""
+
+    is_first_failure: bool
+    is_new_signature: bool
+    is_reminder: bool
+    failures: int
+    error_type: str
+    safe_message: str
+
+
+class TelegramRetryTracker:
+    """Track distinct Telegram retry failures with bounded FIFO memory."""
+
+    def __init__(
+        self,
+        *,
+        logger_instance: logging.Logger | None = None,
+        reminder_interval: int = 12,
+        max_remembered_errors: int = 32,
+    ) -> None:
+        if reminder_interval <= 0:
+            raise ValueError("reminder_interval must be greater than zero")
+        if max_remembered_errors <= 0:
+            raise ValueError("max_remembered_errors must be greater than zero")
+        self.logger = logger_instance or logger
+        self.reminder_interval = reminder_interval
+        self.max_remembered_errors = max_remembered_errors
+        self.failures = 0
+        self.seen_errors: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+    def record_failure(self, error: Exception) -> FailureEvent:
+        """Record a failure and report whether it is new or a reminder boundary."""
+        self.failures += 1
+        error_type = type(error).__name__
+        safe_message = sanitize_telegram_error(error)
+        signature = (error_type, safe_message)
+        is_new_signature = signature not in self.seen_errors
+        if is_new_signature:
+            self.seen_errors[signature] = None
+            if len(self.seen_errors) > self.max_remembered_errors:
+                self.seen_errors.popitem(last=False)
+        return FailureEvent(
+            is_first_failure=self.failures == 1,
+            is_new_signature=is_new_signature,
+            is_reminder=self.failures % self.reminder_interval == 0,
+            failures=self.failures,
+            error_type=error_type,
+            safe_message=safe_message,
+        )
+
+    def record_recovery(self) -> int:
+        """Return the outage length and reset all retry-signature state."""
+        previous_failures = self.failures
+        self.failures = 0
+        self.seen_errors.clear()
+        return previous_failures
 
 
 class _TelegramPollingConnectionMonitor:
@@ -68,8 +150,11 @@ class _TelegramPollingConnectionMonitor:
         self._telebot_logger = logging.getLogger("TeleBot")
         self._log_filter = _TelegramPollingNetworkLogFilter()
         self._connection_lost = False
-        self._failure_count = 0
-        self._seen_errors: dict[tuple[str, str], None] = {}
+        self._retry_tracker = TelegramRetryTracker(
+            logger_instance=logger,
+            reminder_interval=self._REMINDER_INTERVAL,
+            max_remembered_errors=self._MAX_REMEMBERED_ERRORS,
+        )
         self._polling_started = False
         self._polling_connected = False
 
@@ -115,32 +200,33 @@ class _TelegramPollingConnectionMonitor:
         self._original_get_updates = None
         self._telebot_logger.removeFilter(self._log_filter)
 
+    @property
+    def _failure_count(self) -> int:
+        """Compatibility view of the shared retry tracker counter."""
+        return self._retry_tracker.failures
+
+    @property
+    def _seen_errors(self):
+        """Compatibility view of the shared bounded signature cache."""
+        return self._retry_tracker.seen_errors
+
     def _record_failure(self, error: Exception) -> None:
-        was_lost = self._connection_lost
+        event = self._retry_tracker.record_failure(error)
         self._connection_lost = True
-        self._failure_count += 1
-
-        error_key = (type(error).__name__, str(error))
-        if error_key not in self._seen_errors:
-            self._seen_errors[error_key] = None
-            if len(self._seen_errors) > self._MAX_REMEMBERED_ERRORS:
-                self._seen_errors.pop(next(iter(self._seen_errors)))
-
-            if was_lost:
-                logger.warning(
-                    "Telegram polling retry failed with a different network error: %s",
-                    error,
-                )
-            else:
-                logger.error(
-                    "Telegram connection lost. Polling will retry. Error: %s",
-                    error,
-                )
-
-        if self._failure_count % self._REMINDER_INTERVAL == 0:
+        if event.is_first_failure:
+            logger.error(
+                "Telegram connection lost. Polling will retry. Error: %s",
+                event.safe_message,
+            )
+        elif event.is_new_signature:
+            logger.warning(
+                "Telegram polling retry failed with a different network error: %s",
+                event.safe_message,
+            )
+        if event.is_reminder:
             logger.warning(
                 "Telegram connection is still unavailable. Retry attempts: %s",
-                self._failure_count,
+                event.failures,
             )
 
     def _record_success(self) -> None:
@@ -156,5 +242,4 @@ class _TelegramPollingConnectionMonitor:
 
         logger.info("Telegram connection restored. Polling resumed.")
         self._connection_lost = False
-        self._failure_count = 0
-        self._seen_errors.clear()
+        self._retry_tracker.record_recovery()

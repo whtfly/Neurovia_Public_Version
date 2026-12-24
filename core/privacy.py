@@ -22,16 +22,19 @@ def _redact_secret_assignment(match: re.Match[str]) -> str:
     return f"{match.group('prefix')}{value}"
 
 
-_URL_CREDENTIALS = re.compile(
-    r"(?i)(https?://)[^/@\s:]+(?::[^/@\s]*)?@"
-)
+_URL_CREDENTIALS = re.compile(r"(?i)(https?://)[^/@\s:]+(?::[^/@\s]*)?@")
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _TELEGRAM_API_REQUEST_QUERY = re.compile(
     r"""(?i)((?:https?://api\.telegram\.org)?/bot[^/\s?]+/[A-Za-z][A-Za-z0-9_]*)\?([^\s"')]+)"""
 )
-_SAFE_TELEGRAM_QUERY_PARAMS = frozenset({
-    "offset", "limit", "timeout", "allowed_updates",
-})
+_SAFE_TELEGRAM_QUERY_PARAMS = frozenset(
+    {
+        "offset",
+        "limit",
+        "timeout",
+        "allowed_updates",
+    }
+)
 
 
 def _redact_telegram_api_query(match: re.Match[str]) -> str:
@@ -48,7 +51,9 @@ def _redact_telegram_api_query(match: re.Match[str]) -> str:
     return f"{match.group(1)}?{'&'.join(safe_query_parts)}"
 
 
-_WINDOWS_USER_PATH = re.compile(r"(?i)\b[A-Z]:\\Users\\[^\r\n,;|\"']+?(?=(?:\s+[A-Za-z_][\w.-]*=)|[,;|\"'\r\n]|$)")
+_WINDOWS_USER_PATH = re.compile(
+    r"(?i)\b[A-Z]:\\Users\\[^\r\n,;|\"']+?(?=(?:\s+[A-Za-z_][\w.-]*=)|[,;|\"'\r\n]|$)"
+)
 _TELEGRAM_BOT_TOKEN = re.compile(r"(?i)\bbot\d+:[A-Za-z0-9_-]+")
 _KNOWN_TOKENS = re.compile(
     r"(?i)\b(?:gsk_[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|\d{8,12}:[A-Za-z0-9_-]{30,})\b"

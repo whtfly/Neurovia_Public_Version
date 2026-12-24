@@ -52,7 +52,6 @@ class AIService:
     VALID_ROLES = set(ROLE_PROMPTS) | {"music_downloader"}
     _HORIZONTAL_RULE_RE = re.compile(r"(?m)^[ \t]*[-_=*—–]{3,}[ \t]*$")
 
-
     def __init__(
         self,
         client: Groq,
@@ -211,10 +210,16 @@ class AIService:
         selected = []
         used_chars = 0
         for index in range(end - 2, -1, -2):
-            exchange = chat_history[index:index + 2]
-            if len(exchange) != 2 or exchange[0].get("role") != "user" or exchange[1].get("role") != "assistant":
+            exchange = chat_history[index : index + 2]
+            if (
+                len(exchange) != 2
+                or exchange[0].get("role") != "user"
+                or exchange[1].get("role") != "assistant"
+            ):
                 continue
-            exchange_chars = sum(len(str(item.get("content") or "")) for item in exchange)
+            exchange_chars = sum(
+                len(str(item.get("content") or "")) for item in exchange
+            )
             if used_chars + exchange_chars > max_chars:
                 break
             selected[0:0] = exchange
@@ -254,7 +259,7 @@ class AIService:
                 output.append(line)
                 if fence_match:
                     marker = fence_match.group(1)
-                    trailing = content[len(fence_match.group(0)):].strip()
+                    trailing = content[len(fence_match.group(0)) :].strip()
                     if (
                         marker[0] == fence_char
                         and len(marker) >= fence_length
@@ -302,7 +307,7 @@ class AIService:
                 row = cls._split_markdown_table_row(row_content)
                 if row is None:
                     break
-                row = (row + [""] * len(header))[:len(header)]
+                row = (row + [""] * len(header))[: len(header)]
                 first = row[0].strip()
                 if first:
                     details = [
@@ -340,7 +345,7 @@ class AIService:
                 cleaned_lines.append(line)
                 if fence_match:
                     marker = fence_match.group(1)
-                    trailing = line_content[len(fence_match.group(0)):].strip()
+                    trailing = line_content[len(fence_match.group(0)) :].strip()
                     if (
                         marker[0] == fence_char
                         and len(marker) >= fence_length
@@ -358,7 +363,7 @@ class AIService:
                 continue
 
             if cls._HORIZONTAL_RULE_RE.fullmatch(line_content):
-                cleaned_lines.append(line[len(line_content):])
+                cleaned_lines.append(line[len(line_content) :])
                 continue
 
             cleaned_lines.append(line)
@@ -473,7 +478,9 @@ class AIService:
         try:
             pending = self.history.get_pending_compaction_messages(chat_id, limit=12)
         except Exception:
-            logger.warning("Unable to inspect history archive for compaction", exc_info=True)
+            logger.warning(
+                "Unable to inspect history archive for compaction", exc_info=True
+            )
             return
         if len(pending) < self.history_compactor.MIN_ARCHIVE_MESSAGES:
             return
@@ -507,9 +514,13 @@ class AIService:
         except Exception:
             with self._history_compaction_guard:
                 self._history_compactions_in_flight.discard(scope_key)
-                self._history_compaction_retry_after[scope_key] = time.monotonic() + 60.0
+                self._history_compaction_retry_after[scope_key] = (
+                    time.monotonic() + 60.0
+                )
             self._history_compaction_slots.release()
-            logger.exception("Unable to schedule history compaction | scope=%s", scope[0])
+            logger.exception(
+                "Unable to schedule history compaction | scope=%s", scope[0]
+            )
             return
 
         def finish(completed: Future) -> None:
@@ -519,14 +530,18 @@ class AIService:
                 succeeded = False
             except Exception:
                 succeeded = False
-                logger.exception("Background history compaction crashed | scope=%s", scope[0])
+                logger.exception(
+                    "Background history compaction crashed | scope=%s", scope[0]
+                )
             with self._history_compaction_guard:
                 self._history_compactions_in_flight.discard(scope_key)
                 if succeeded:
                     self._history_compaction_retry_after.pop(scope_key, None)
                 else:
                     # Avoid retrying a transient Groq failure on every new message.
-                    self._history_compaction_retry_after[scope_key] = time.monotonic() + 60.0
+                    self._history_compaction_retry_after[scope_key] = (
+                        time.monotonic() + 60.0
+                    )
             self._history_compaction_slots.release()
             if succeeded:
                 # One compaction call processes at most MAX_BATCH_MESSAGES.
@@ -575,12 +590,14 @@ class AIService:
         ):
             if chat_id == actor_id:
                 routing_messages = [
-                    item for item in previous_messages
+                    item
+                    for item in previous_messages
                     if item.get("author_id") in (None, actor_id)
                 ]
             else:
                 routing_messages = [
-                    item for item in previous_messages
+                    item
+                    for item in previous_messages
                     if item.get("author_id") == actor_id
                 ]
         else:
@@ -637,7 +654,9 @@ class AIService:
                     for item in reversed(routing_messages):
                         if item.get("role") != "user":
                             continue
-                        candidate = self._normalize_history_message(item).get("content", "")
+                        candidate = self._normalize_history_message(item).get(
+                            "content", ""
+                        )
                         if (
                             isinstance(candidate, str)
                             and not RoleRouter.is_bare_music_lookup(candidate)
@@ -734,7 +753,11 @@ class AIService:
             normalized_item = self._normalize_history_message(item)
             message_content = normalized_item["content"]
             author_name = normalized_item.get("author_name")
-            if item.get("role") == "user" and isinstance(author_name, str) and author_name:
+            if (
+                item.get("role") == "user"
+                and isinstance(author_name, str)
+                and author_name
+            ):
                 message_content = f"[{author_name}]: {message_content}"
 
             # Старые математические ответы могли содержать LaTeX.
@@ -777,13 +800,19 @@ class AIService:
         # handlers.common. Не блокируем ответ ИИ сетевым поиском текста песни.
 
         started_at = time.perf_counter()
-        response = chat_completion(self.client,
+        response = chat_completion(
+            self.client,
             model=config.GROQ_CHAT_MODEL,
             temperature=temperature,
             messages=messages,
             max_completion_tokens=config.MAX_AI_RESPONSE_TOKENS,
             reasoning_effort=reasoning,
             usage_type=request_type,
+            **(
+                {"timeout": 4.0}
+                if request_type in {"voice", "photo"}
+                else {}
+            ),
         )
         generation_ms = (time.perf_counter() - started_at) * 1000
         ai_reply = response.choices[0].message.content

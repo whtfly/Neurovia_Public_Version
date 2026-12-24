@@ -8,9 +8,7 @@ groq
 
 # Музыка, изображения и мультимедиа
 Pillow
-lyricsgenius
-yt-dlp[default]
-shazamio
+yt-dlp[default]>=2026.12.12
 ytmusicapi==1.12.1
 
 # Сеть, системные метрики и часовые пояса

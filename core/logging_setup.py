@@ -16,7 +16,7 @@ LOG_RETENTION_DAYS = 30
 MAX_LOG_FILE_BYTES = 5 * 1024 * 1024
 MAX_LOG_RECORD_BYTES = 64 * 1024
 LOG_BACKUP_COUNT = 2
-LOG_LEVEL = logging.INFO
+LOG_LEVEL = logging.DEBUG
 
 
 class ConsoleOutputFilter(logging.Filter):
@@ -54,11 +54,14 @@ class ContextualFormatter(logging.Formatter):
         label = labels.get(attribute)
         if not label:
             return False
-        return re.search(
-            rf"(?<![\w]){label}\s*[=:]\s*{re.escape(str(value))}(?![\w])",
-            message,
-            flags=re.IGNORECASE,
-        ) is not None
+        return (
+            re.search(
+                rf"(?<![\w]){label}\s*[=:]\s*{re.escape(str(value))}(?![\w])",
+                message,
+                flags=re.IGNORECASE,
+            )
+            is not None
+        )
 
     @staticmethod
     def _normalize_message_fields(message: str) -> str:
@@ -101,7 +104,11 @@ class ContextualFormatter(logging.Formatter):
             value = getattr(record, attribute, "-")
             if value in (None, "", "-"):
                 continue
-            if attribute == "user_id" and chat_id not in (None, "", "-") and user_id == chat_id:
+            if (
+                attribute == "user_id"
+                and chat_id not in (None, "", "-")
+                and user_id == chat_id
+            ):
                 continue
             if self._message_contains_context(message, attribute, str(value)):
                 continue
@@ -112,7 +119,7 @@ class ContextualFormatter(logging.Formatter):
             record.asctime = self.formatTime(record, self.datefmt)
         prefix = self.formatMessage(record)
         if message and prefix.endswith(message):
-            prefix = prefix[:-len(message)].rstrip()
+            prefix = prefix[: -len(message)].rstrip()
 
         fields = [prefix] if prefix else []
         fields.extend(context)
@@ -150,7 +157,9 @@ class ConsoleFormatter(ContextualFormatter):
         "white_on_red": "\x1b[37;41m",
     }
 
-    def __init__(self, fmt: str, datefmt: str | None = None, *, use_colors: bool = False):
+    def __init__(
+        self, fmt: str, datefmt: str | None = None, *, use_colors: bool = False
+    ):
         super().__init__(fmt=fmt, datefmt=datefmt)
         self.use_colors = use_colors
 
@@ -306,7 +315,7 @@ class DateBasedFileHandler(logging.Handler):
 
         suffix = " [record truncated]"
         suffix_bytes = suffix.encode("utf-8")
-        prefix = encoded[:max(0, limit - len(suffix_bytes))]
+        prefix = encoded[: max(0, limit - len(suffix_bytes))]
         return prefix.decode("utf-8", errors="ignore") + suffix
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -360,6 +369,12 @@ def _structured_formatter() -> logging.Formatter:
     )
 
 
+def _configure_third_party_loggers() -> None:
+    """Suppress verbose transport/client diagnostics while preserving app DEBUG."""
+    for logger_name in ("httpx", "httpcore", "urllib3"):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+
 def setup_logging() -> None:
     """Настраивает компактный вывод в консоль и отдельные ежедневные логи."""
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -404,15 +419,10 @@ def setup_logging() -> None:
 
     user_handler = _make_file_handler(
         "user",
-        UserEventFormatter(
-            fmt="%(asctime)s",
-            datefmt=None
-        ),
+        UserEventFormatter(fmt="%(asctime)s", datefmt=None),
     )
     user_handler.setLevel(logging.INFO)
     user_logger.addHandler(user_handler)
 
     # Не выводим избыточные низкоуровневые сообщения сетевого транспорта.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-    logging.getLogger("lyricsgenius").setLevel(logging.WARNING)
+    _configure_third_party_loggers()

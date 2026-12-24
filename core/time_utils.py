@@ -1,4 +1,5 @@
 """Общие функции Neurovia для работы с датой и временем с учётом часового пояса."""
+
 from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Union
@@ -19,7 +20,6 @@ class TimezoneFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         """Формирует запись лога и маскирует чувствительные данные."""
         return sanitize_sensitive_text(super().format(record))
-
 
 
 def now_local() -> datetime:
@@ -61,17 +61,6 @@ def format_tg_datetime(value: DateTimeInput = None) -> str:
     """Форматирует дату и время для отображения в Telegram."""
     target = to_local_datetime(value)
     return f"{target:%d.%m.%Y %H:%M:%S} {_timezone_label(target)}"
-
-
-def format_clock(value: DateTimeInput = None) -> str:
-    """Форматирует локальное время без даты."""
-    target = to_local_datetime(value)
-    return f"{target:%H:%M} {_timezone_label(target)}"
-
-
-def format_log_short(value: DateTimeInput = None) -> str:
-    """Форматирует краткую временную метку для логов."""
-    return to_local_datetime(value).strftime("%H:%M %d.%m")
 
 
 def format_log_timestamp(unix_timestamp: float) -> str:

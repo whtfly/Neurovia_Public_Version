@@ -1,4 +1,5 @@
 """Typed search result separating confident matches from alternatives."""
+
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 

@@ -2,7 +2,7 @@
 
 import logging
 
-from core.request_context import set_session_id
+from core.request_context import get_current_admission_context, set_session_id
 from handlers.common import get_message_actor_id, log_incoming, process_ai_message
 from handlers.keyboards import SYSTEM_REPLY_BUTTONS
 
@@ -21,6 +21,7 @@ def register_message_handlers(
     request_guard=None,
 ) -> None:
     """Register the text-message handler and route accepted requests."""
+
     @bot.message_handler(content_types=["text"])
     def handle_text(message):
         chat_id = message.chat.id
@@ -34,12 +35,15 @@ def register_message_handlers(
         user = getattr(message, "from_user", None)
         actor_id = get_message_actor_id(message)
         actor_name = (
-            getattr(user, "first_name", None)
-            or getattr(user, "username", None)
-        ) if actor_id is not None else None
+            (getattr(user, "first_name", None) or getattr(user, "username", None))
+            if actor_id is not None
+            else None
+        )
         actor_scope_id = (
             actor_id
-            if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0
+            if isinstance(actor_id, int)
+            and not isinstance(actor_id, bool)
+            and actor_id > 0
             else 0
         )
         scope_key = (chat_id, actor_scope_id)
@@ -62,7 +66,23 @@ def register_message_handlers(
 
         # Background MusicSearchSession objects do not own text routing.
         # Only an explicitly selected ModeManager mode may route text to music.
-        if action in {"continue", "search"} and user_text.strip().casefold() in {"назад", "отмена"}:
+        if action == "popular" and user_text.strip().casefold() in {
+            "назад",
+            "отмена",
+        }:
+            # The dedicated Top-10 handler owns prompt invalidation and UI
+            # cleanup. Do not consume the mode here or emit a duplicate notice.
+            return
+
+        if action == "popular":
+            # The dedicated Top-10 handler owns artist text. Never send it to AI
+            # if a generic text handler happens to be registered first.
+            return
+
+        if action in {"continue", "search"} and user_text.strip().casefold() in {
+            "назад",
+            "отмена",
+        }:
             mode_logger.info("mode.cancelled | mode=%s", action)
             if cancel_music_search is not None:
                 cancel_music_search(chat_id, actor_id=actor_scope_id)
@@ -77,7 +97,13 @@ def register_message_handlers(
             # Search is a one-shot mode and belongs only to its selecting user.
             music_pending.pop(scope_key, None)
             mode_logger.info("mode.consumed | mode=search")
-            execute_music_search(chat_id, user_text, actor_id=actor_id, on_admitted=log_accepted)
+            execute_music_search(
+                chat_id,
+                user_text,
+                actor_id=actor_id,
+                on_admitted=log_accepted,
+                admission_context=get_current_admission_context(),
+            )
             return
 
         if action == "continue":
@@ -89,9 +115,11 @@ def register_message_handlers(
                 user_text,
                 on_music_search=execute_music_search,
                 force_role="singer",
+                request_type="music",
                 request_guard=request_guard,
                 actor_id=actor_id,
                 actor_name=actor_name,
+                admission_context=get_current_admission_context(),
                 on_admitted=log_accepted,
             )
             return
@@ -105,9 +133,8 @@ def register_message_handlers(
             return
 
         reply_message = getattr(message, "reply_to_message", None)
-        routing_context = (
-            getattr(reply_message, "text", None)
-            or getattr(reply_message, "caption", None)
+        routing_context = getattr(reply_message, "text", None) or getattr(
+            reply_message, "caption", None
         )
         process_ai_message(
             bot,
@@ -118,6 +145,8 @@ def register_message_handlers(
             request_guard=request_guard,
             actor_id=actor_id,
             actor_name=actor_name,
+            admission_context=get_current_admission_context(),
             on_admitted=log_accepted,
             routing_context=routing_context,
+            request_type="music" if action == "lyrics" else "text",
         )

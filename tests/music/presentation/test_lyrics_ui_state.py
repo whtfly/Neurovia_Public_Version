@@ -3,7 +3,7 @@ import os
 os.environ.setdefault("TELEGRAM_TOKEN", "test-telegram-token")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 
-from handlers.music_handlers import LyricsUIState
+from music.presentation.telegram.lyrics_ui import LyricsUIState
 
 
 def test_lyrics_state_lru_evicts_oldest_and_cleans_related_keys():

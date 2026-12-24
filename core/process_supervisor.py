@@ -21,6 +21,7 @@ logger = logging.getLogger("neurovia.process_supervisor")
 
 def _serialize_start_across_processes(method):
     """Сериализует поиск процесса и вызов Popen между независимыми контроллерами."""
+
     @wraps(method)
     def wrapper(self, *args, **kwargs):
         lock = SingleInstanceLock(
@@ -28,19 +29,25 @@ def _serialize_start_across_processes(method):
         )
         with lock as acquired:
             if not acquired:
-                logger.info("Could not acquire the Neurovia start lock; another start may be in progress.")
+                logger.info(
+                    "Could not acquire the Neurovia start lock; another start may be in progress."
+                )
                 return False
             return method(self, *args, **kwargs)
+
     return wrapper
 
 
 def _serialize_lifecycle(method):
     """Предотвращает одновременное выполнение операций запуска, остановки и обслуживания."""
+
     @wraps(method)
     def wrapper(self, *args, **kwargs):
         with self._lifecycle_lock:
             return method(self, *args, **kwargs)
+
     return wrapper
+
 
 _PIPE_ENV = "NEUROVIA_LIFECYCLE_PIPE"
 _AUTH_ENV = "NEUROVIA_LIFECYCLE_AUTHKEY"
@@ -89,23 +96,32 @@ class ProcessSupervisor:
     def start(self) -> bool:
         """Запускает Neurovia и ожидает подключения аутентифицированного IPC-канала."""
         if self._platform_name() != "Windows":
-            raise RuntimeError("Удалённое управление процессом поддерживается только на Windows.")
+            raise RuntimeError(
+                "Удалённое управление процессом поддерживается только на Windows."
+            )
         with self._lock:
             if self._process is not None and self._process.poll() is None:
                 return False
             self._cleanup_channel_locked()
             external_pid = self._find_external_process()
             if external_pid is not None:
-                logger.warning("Neurovia is already running outside the controller | pid=%s", external_pid)
+                logger.warning(
+                    "Neurovia is already running outside the controller | pid=%s",
+                    external_pid,
+                )
                 return False
             if not self.python_executable.is_file():
                 raise FileNotFoundError(f"Python не найден: {self.python_executable}")
             if not self.main_script.is_file():
-                raise FileNotFoundError(f"Точка входа Neurovia не найдена: {self.main_script}")
+                raise FileNotFoundError(
+                    f"Точка входа Neurovia не найдена: {self.main_script}"
+                )
 
             address = rf"\\.\pipe\NeuroviaLifecycle-{uuid.uuid4().hex}"
             authkey = secrets.token_bytes(32)
-            listener = self._listener_factory(address, family="AF_PIPE", authkey=authkey)
+            listener = self._listener_factory(
+                address, family="AF_PIPE", authkey=authkey
+            )
             self._listener = listener
             self._connected.clear()
             self._connection = None
@@ -202,9 +218,8 @@ class ProcessSupervisor:
                     connection.close()
                     return
                 launcher_pid = int(self._process.pid)
-                if (
-                    child_pid != launcher_pid
-                    and not self._is_expected_launcher_child(child_pid, launcher_pid)
+                if child_pid != launcher_pid and not self._is_expected_launcher_child(
+                    child_pid, launcher_pid
                 ):
                     logger.warning(
                         "Rejected lifecycle IPC handshake with unexpected PID | "
@@ -262,7 +277,8 @@ class ProcessSupervisor:
                 startup_pending = bool(
                     not connected
                     and self._startup_started_at is not None
-                    and time.monotonic() - self._startup_started_at < self.startup_timeout
+                    and time.monotonic() - self._startup_started_at
+                    < self.startup_timeout
                 )
             else:
                 pid = self._find_external_process()
@@ -355,7 +371,9 @@ class ProcessSupervisor:
             self._connected.wait(min(0.25, remaining))
 
         if not self._connected.is_set():
-            logger.error("Neurovia is running but its authenticated lifecycle channel is not connected.")
+            logger.error(
+                "Neurovia is running but its authenticated lifecycle channel is not connected."
+            )
             return False
 
         with self._lock:
@@ -403,7 +421,9 @@ class ProcessSupervisor:
             self._last_exit_code = process.returncode
             self._cleanup_channel_locked()
         if exit_code != 0:
-            logger.error("Neurovia stopped with a non-zero exit code | exit_code=%s", exit_code)
+            logger.error(
+                "Neurovia stopped with a non-zero exit code | exit_code=%s", exit_code
+            )
             return False
         with self._lock:
             self._expected_running = False
@@ -416,7 +436,11 @@ class ProcessSupervisor:
         """Включает или отключает техобслуживание, не останавливая процесс и polling."""
         with self._lock:
             process = self._process
-            if process is None or process.poll() is not None or not self._connected.is_set():
+            if (
+                process is None
+                or process.poll() is not None
+                or not self._connected.is_set()
+            ):
                 return False
             connection = self._connection
             if connection is None:
@@ -430,16 +454,24 @@ class ProcessSupervisor:
         request_id = uuid.uuid4().hex
         deadline = time.monotonic() + 10.0
         try:
-            connection.send({
-                "action": "maintenance",
-                "request_id": request_id,
-                "enabled": bool(enabled),
-            })
+            connection.send(
+                {
+                    "action": "maintenance",
+                    "request_id": request_id,
+                    "enabled": bool(enabled),
+                }
+            )
             acknowledgement = None
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not hasattr(connection, "poll") or not connection.poll(remaining):
-                    logger.warning("Neurovia did not acknowledge the maintenance mode change.")
+                if (
+                    remaining <= 0
+                    or not hasattr(connection, "poll")
+                    or not connection.poll(remaining)
+                ):
+                    logger.warning(
+                        "Neurovia did not acknowledge the maintenance mode change."
+                    )
                     return False
                 candidate = connection.recv()
                 if (
@@ -449,7 +481,9 @@ class ProcessSupervisor:
                 ):
                     acknowledgement = candidate
                     break
-                logger.debug("Ignored stale or unrelated lifecycle IPC acknowledgement.")
+                logger.debug(
+                    "Ignored stale or unrelated lifecycle IPC acknowledgement."
+                )
         except (EOFError, OSError, ValueError):
             logger.exception("Could not confirm maintenance mode request to Neurovia.")
             return False
@@ -460,7 +494,9 @@ class ProcessSupervisor:
             or not acknowledgement.get("success")
             or acknowledgement.get("enabled") is not bool(enabled)
         ):
-            logger.error("Neurovia rejected or returned an invalid maintenance mode acknowledgement.")
+            logger.error(
+                "Neurovia rejected or returned an invalid maintenance mode acknowledgement."
+            )
             return False
 
         with self._lock:
@@ -470,7 +506,9 @@ class ProcessSupervisor:
                 or self._connection is not connection
                 or not self._connected.is_set()
             ):
-                logger.warning("Neurovia state changed before maintenance acknowledgement was applied.")
+                logger.warning(
+                    "Neurovia state changed before maintenance acknowledgement was applied."
+                )
                 return False
             self._maintenance_mode = bool(enabled)
             return True
@@ -521,7 +559,9 @@ class ProcessSupervisor:
                     if candidate == expected_script:
                         return process_pid
         except psutil.Error:
-            logger.exception("Could not inspect running processes for an existing Neurovia instance.")
+            logger.exception(
+                "Could not inspect running processes for an existing Neurovia instance."
+            )
         return None
 
     def _cleanup_channel_locked(self) -> None:
