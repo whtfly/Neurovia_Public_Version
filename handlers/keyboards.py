@@ -4,7 +4,6 @@ from telebot import types
 
 
 HELP_BUTTON = "Возможности"
-JOKE_BUTTON = "Пошутить"
 MUSIC_BUTTON = "Поиск музыки"
 # Keep labels from keyboards already delivered to Telegram clients working
 # until users receive a refreshed reply keyboard.
@@ -24,10 +23,8 @@ SYSTEM_REPLY_BUTTONS = (
         {
             POPULAR_BUTTON,
             HELP_BUTTON,
-            JOKE_BUTTON,
             RESET_HISTORY_BUTTON,
             "Помощь",
-            "Расскажи шутку",
             "Сбросить память",
         }
     )
@@ -51,6 +48,5 @@ def build_main_keyboard(
         is_persistent=True,
     )
     keyboard.row(MUSIC_BUTTON, POPULAR_BUTTON)
-    keyboard.row(HELP_BUTTON, JOKE_BUTTON)
-    keyboard.row(RESET_HISTORY_BUTTON)
+    keyboard.row(HELP_BUTTON, RESET_HISTORY_BUTTON)
     return keyboard

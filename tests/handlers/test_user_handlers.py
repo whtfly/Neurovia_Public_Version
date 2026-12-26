@@ -320,68 +320,20 @@ def test_group_reset_cancels_only_requesting_users_top10_state():
     cancel_popular_search.assert_called_once_with(chat_id=-100123, actor_id=111)
 
 
-def test_joke_prompt_bounds_each_recent_assistant_message(monkeypatch):
-    import handlers.user_handlers as module
-    from handlers.keyboards import JOKE_BUTTON
-
-    bot = FakeBot()
-    long_text = "A" * 500
-    history = Mock()
-    history.get.return_value = [
-        {"role": "assistant", "content": long_text},
-        {"role": "user", "content": "ignore this"},
-        {"role": "assistant", "content": long_text},
-        {"role": "assistant", "content": long_text},
-        {"role": "assistant", "content": None},
-    ]
-    ai_service = SimpleNamespace(history=history)
-    process_ai_message = Mock()
-    monkeypatch.setattr(module, "process_ai_message", process_ai_message)
-
-    register_user_handlers(
-        bot=bot,
-        ai_service=ai_service,
-        user_repository=Mock(),
-        music_pending=ModeManager(),
-    )
-    joke_handler = next(
-        function
-        for _options, function in bot.handlers
-        if function.__name__ == "joke_button"
-    )
-    joke_handler(
-        SimpleNamespace(
-            chat=SimpleNamespace(id=-100123),
-            from_user=SimpleNamespace(id=111, first_name="Alice", username="alice"),
-            text=JOKE_BUTTON,
-        )
-    )
-
-    prompt = process_ai_message.call_args.args[3]
-    assert prompt.count("A" * 200) == 3
-    assert "A" * 201 not in prompt
-    assert "ignore this" not in prompt
-
-
-def test_help_and_joke_buttons_clear_only_requesting_users_mode(monkeypatch):
-    import handlers.user_handlers as module
-    from handlers.keyboards import HELP_BUTTON, JOKE_BUTTON
+def test_help_button_clears_only_requesting_users_mode():
+    from handlers.keyboards import HELP_BUTTON
 
     bot = FakeBot()
     music_pending = ModeManager()
     chat_id, alice_id, bob_id = -100123, 111, 222
     music_pending.set((chat_id, alice_id), "lyrics")
     music_pending.set((chat_id, bob_id), "search")
-    ai_service = SimpleNamespace(history=Mock())
-    ai_service.history.get.return_value = []
     cancel_popular_search = Mock()
     cancel_music_search = Mock()
-    process_ai_message = Mock()
-    monkeypatch.setattr(module, "process_ai_message", process_ai_message)
 
     register_user_handlers(
         bot=bot,
-        ai_service=ai_service,
+        ai_service=SimpleNamespace(),
         user_repository=Mock(),
         music_pending=music_pending,
         cancel_music_search=cancel_music_search,
@@ -392,12 +344,6 @@ def test_help_and_joke_buttons_clear_only_requesting_users_mode(monkeypatch):
         for _options, function in bot.handlers
         if function.__name__ == "help_button"
     )
-    joke_handler = next(
-        function
-        for _options, function in bot.handlers
-        if function.__name__ == "joke_button"
-    )
-
     help_handler(
         SimpleNamespace(
             chat=SimpleNamespace(id=chat_id),
@@ -405,27 +351,43 @@ def test_help_and_joke_buttons_clear_only_requesting_users_mode(monkeypatch):
             text=HELP_BUTTON,
         )
     )
-    assert music_pending.get((chat_id, alice_id)) is None
-    assert music_pending.get((chat_id, bob_id)) == "search"
 
-    music_pending.set((chat_id, alice_id), "popular")
-    joke_handler(
-        SimpleNamespace(
-            chat=SimpleNamespace(id=chat_id),
-            from_user=SimpleNamespace(id=alice_id),
-            text=JOKE_BUTTON,
-        )
-    )
     assert music_pending.get((chat_id, alice_id)) is None
     assert music_pending.get((chat_id, bob_id)) == "search"
-    assert cancel_popular_search.call_count == 2
-    assert cancel_music_search.call_count == 2
-    assert all(
-        call.kwargs
-        == {
-            "actor_id": alice_id,
-            "clear_awaiting_clue": True,
-        }
-        for call in cancel_music_search.call_args_list
+    cancel_popular_search.assert_called_once_with(chat_id=chat_id, actor_id=alice_id)
+    cancel_music_search.assert_called_once_with(
+        chat_id,
+        actor_id=alice_id,
+        clear_awaiting_clue=True,
     )
-    process_ai_message.assert_called_once()
+
+
+def test_user_menu_and_registration_do_not_expose_joke_feature():
+    from handlers.keyboards import (
+        HELP_BUTTON,
+        MUSIC_BUTTON,
+        POPULAR_BUTTON,
+        RESET_HISTORY_BUTTON,
+        build_main_keyboard,
+    )
+
+    bot = FakeBot()
+    register_user_handlers(
+        bot=bot,
+        ai_service=SimpleNamespace(),
+        user_repository=Mock(),
+        music_pending=ModeManager(),
+    )
+
+    assert not any(
+        function.__name__ == "joke_button"
+        for _options, function in bot.handlers
+    )
+    keyboard = build_main_keyboard(123)
+    assert [
+        [button.get("text") if isinstance(button, dict) else button.text for button in row]
+        for row in keyboard.keyboard
+    ] == [
+        [MUSIC_BUTTON, POPULAR_BUTTON],
+        [HELP_BUTTON, RESET_HISTORY_BUTTON],
+    ]

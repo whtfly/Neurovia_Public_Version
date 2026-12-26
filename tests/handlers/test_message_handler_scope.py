@@ -6,6 +6,8 @@ os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from handlers.message_handlers import register_message_handlers
 from music.presentation.telegram.music_handlers import register_music_handlers
 from music.infrastructure.task_queue import MusicTaskQueue
@@ -182,6 +184,48 @@ def test_music_refinement_invokes_admission_callback_once_for_consumed_message()
     on_admitted.assert_called_once_with()
 
 
+def test_rejected_clue_falls_back_to_regular_music_search():
+    bot = FakeBot()
+    music_pending = ModeManager()
+    music_pending.set(
+        (123, 456),
+        "clue",
+        metadata={"target_session_id": 987},
+    )
+    execute_music_search = Mock()
+    handle_music_refinement = Mock(return_value=False)
+
+    register_message_handlers(
+        bot=bot,
+        ai_service=SimpleNamespace(clear_session=Mock()),
+        music_pending=music_pending,
+        execute_music_search=execute_music_search,
+        handle_music_refinement=handle_music_refinement,
+    )
+
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=123),
+        from_user=SimpleNamespace(id=456, first_name="Alice", username="alice"),
+        message_id=82,
+        date=None,
+        caption=None,
+        text="antarctica",
+    )
+    bot.handlers["text"](message)
+
+    handle_music_refinement.assert_called_once()
+    assert handle_music_refinement.call_args.kwargs["target_session_id"] == 987
+    execute_music_search.assert_called_once_with(
+        123,
+        "antarctica",
+        actor_id=456,
+        on_admitted=execute_music_search.call_args.kwargs["on_admitted"],
+        admission_context=None,
+    )
+    assert callable(execute_music_search.call_args.kwargs["on_admitted"])
+    assert music_pending.get((123, 456)) is None
+
+
 def test_selected_search_mode_passes_admission_callback_to_real_music_search():
     from music.presentation.telegram import music_handlers
 
@@ -235,7 +279,7 @@ def test_selected_search_mode_passes_admission_callback_to_real_music_search():
 
     assert music_pending.get((123, 456)) is None
     assert any(
-        "Ищу песню по этому фрагменту текста" in text
+        "Ищу «Nightcall Kavinsky»…" in text
         for _chat_id, text, _kwargs in bot.sent_messages
     )
     assert any(
@@ -285,13 +329,18 @@ def test_background_music_session_does_not_capture_ordinary_chat_text(monkeypatc
     assert process_calls[0][0][3] == message.text
 
 
-def test_unrecognized_command_clears_only_sender_mode_and_never_enters_ai(monkeypatch):
+@pytest.mark.parametrize("mode", ["popular", "search", "lyrics"])
+@pytest.mark.parametrize("text", ["/", "/////", "/unknown", "🔥", "\u2800"])
+def test_unrecognized_slash_input_preserves_active_music_mode_and_never_enters_ai(
+    monkeypatch, mode, text
+):
     bot = FakeBot()
     music_pending = ModeManager()
-    music_pending.set((-100123, 111), "lyrics")
+    music_pending.set((-100123, 111), mode)
     music_pending.set((-100123, 222), "search")
     ai_service = SimpleNamespace(clear_session=Mock())
     process_ai_message = Mock()
+    execute_music_search = Mock()
     monkeypatch.setattr(
         "handlers.message_handlers.process_ai_message", process_ai_message
     )
@@ -300,7 +349,7 @@ def test_unrecognized_command_clears_only_sender_mode_and_never_enters_ai(monkey
         bot=bot,
         ai_service=ai_service,
         music_pending=music_pending,
-        execute_music_search=Mock(),
+        execute_music_search=execute_music_search,
     )
     message = SimpleNamespace(
         chat=SimpleNamespace(id=-100123),
@@ -308,13 +357,25 @@ def test_unrecognized_command_clears_only_sender_mode_and_never_enters_ai(monkey
         message_id=84,
         date=None,
         caption=None,
-        text="/unknown",
+        text=text,
     )
     bot.handlers["text"](message)
 
-    assert music_pending.get((-100123, 111)) is None
+    assert music_pending.get((-100123, 111)) == mode
     assert music_pending.get((-100123, 222)) == "search"
+    assert bot.sent_messages
+    assert "Назад" in bot.sent_messages[-1][1]
     process_ai_message.assert_not_called()
+
+    message.text = "кишлак"
+    bot.handlers["text"](message)
+    process_ai_message.assert_not_called()
+    if mode == "search":
+        execute_music_search.assert_called_once()
+        assert music_pending.get((-100123, 111)) is None
+    else:
+        execute_music_search.assert_not_called()
+        assert music_pending.get((-100123, 111)) == mode
 
 
 def test_active_music_refinement_is_routed_before_general_ai(monkeypatch):
@@ -378,4 +439,4 @@ def test_text_reply_to_message_passes_text_as_transient_routing_context(monkeypa
 
     bot.handlers["text"](message)
 
-    assert calls[0][1]["routing_context"] == "A long lyric fragment from the song"
+    assert calls[0][1]["routing_context"] == "[Ответ на сообщение]\nA long lyric fragment from the song"

@@ -1,7 +1,7 @@
 # ADR 0004: Ограниченная очередь музыкальных задач
 
 - Статус: Accepted
-- Область: `music/infrastructure/task_queue.py` (исторический compatibility path: `services/music_task_queue.py`), музыкальные хендлеры и lifecycle приложения
+- Область: `music/infrastructure/task_queue.py`, музыкальные хендлеры и lifecycle приложения
 
 ## Контекст
 
@@ -13,12 +13,7 @@
 
 `MusicTaskQueue` принимает задачи в ограниченную очередь и управляет отдельными worker-потоками. Текущие значения по умолчанию — до 8 worker-потоков и до 100 ожидающих/передаваемых задач; лимиты задаются при создании очереди.
 
-`MusicTaskQueue` и пул Top-10 — разные компоненты. Эта запись описывает
-`MusicTaskQueue` (8 worker / 100 pending по умолчанию). Поиск популярных
-треков использует отдельный `PopularWorkerPool` в
-`music/presentation/telegram/popular_worker_pool.py` (4 worker / 8 pending);
-его lifecycle и per-scope Telegram rendering описаны в
-`docs/MUSIC_ARCHITECTURE.md`.
+Top-10 использует отдельный ограниченный экземпляр той же реализации MusicTaskQueue, создаваемый через task_queue_factory (4 worker / 8 pending). Это отдельная очередь/полоса нагрузки, а не отдельная реализация PopularWorkerPool. Её per-scope state и Telegram rendering находятся в music/presentation/telegram/popular_handlers.py.
 
 Политика планирования:
 

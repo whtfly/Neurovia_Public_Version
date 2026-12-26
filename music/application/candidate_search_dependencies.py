@@ -27,6 +27,7 @@ class CandidateProviderSearchDependencies:
     submit_candidate_provider: Any
     assess_music_candidate: Any
     wait: Any = None
+    record_provider_failure: Any = None
 
 
 @dataclass(frozen=True)
@@ -46,3 +47,4 @@ class CandidateSearchDependencies:
     provider_search: CandidateProviderSearchDependencies
     search_lyrics_candidates: Any = None
     track_identity_resolver: Any = None
+    search_with_discovery_result: Any = None

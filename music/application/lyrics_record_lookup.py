@@ -3,6 +3,7 @@
 import hashlib
 import inspect
 import logging
+import re
 import threading
 import time
 from copy import deepcopy
@@ -11,8 +12,17 @@ from typing import Any
 
 
 from music.domain.identity import _genius_lyrics_record_id
+from music.domain.metadata_sanitizer import (
+    sanitize_track_metadata,
+    split_collaborator_artists,
+)
 from music.domain.models.search_deadline import SearchDeadline
-from music.domain.text_normalization import normalize_text
+from music.domain.text_normalization import (
+    normalize_text,
+    normalize_match_text,
+    transliterate_phonetic_ru_en,
+    transliterate_words,
+)
 from music.domain.verification import clean_genius_lyrics
 from music.domain.errors import (
     SingleFlightCancelled,
@@ -20,6 +30,7 @@ from music.domain.errors import (
 )
 from music.application.lyrics_constants import LYRICS_SEARCH_TIMEOUT_SECONDS
 from music.domain.lyrics_matching import (
+    _artist_name_similarity,
     _clean_genius_metadata,
     _find_contiguous_lyric_match,
     _lyric_match_score,
@@ -29,6 +40,42 @@ from music.domain.lyrics_matching import (
 )
 
 logger = logging.getLogger("music.lyrics")
+
+
+def _artist_identity_keys(value: object) -> set[str]:
+    """Normalize collaborator names and their common transliterations."""
+    keys: set[str] = set()
+    for artist in split_collaborator_artists(value):
+        normalized = normalize_match_text(artist)
+        if not normalized:
+            continue
+        keys.add(normalized)
+        compact = re.sub(r"[\W_]+", "", normalized)
+        if compact:
+            keys.add(compact)
+        phonetic = transliterate_phonetic_ru_en(artist)
+        latin = transliterate_words(artist)
+        keys.add(normalize_match_text(phonetic))
+        keys.add(normalize_match_text(latin))
+        keys.add(normalize_match_text(transliterate_words(phonetic)))
+        keys.add(normalize_match_text(transliterate_phonetic_ru_en(latin)))
+    return {key for key in keys if key}
+
+
+def _artists_compatible(expected_artist: object, actual_artist: object) -> bool:
+    """Return whether two artist strings share a collaborator identity."""
+    if _artist_name_similarity(expected_artist, actual_artist) == 1.0:
+        return True
+    expected = _artist_identity_keys(expected_artist)
+    actual = _artist_identity_keys(actual_artist)
+    if expected.intersection(actual):
+        return True
+    return any(
+        _artist_name_similarity(left, right) >= 0.88
+        for left in expected
+        for right in actual
+        if len(left) >= 5 and len(right) >= 5
+    )
 
 
 class LyricsRecordLookupMixin:
@@ -42,6 +89,8 @@ class LyricsRecordLookupMixin:
         require_lyrics: bool = False,
         genius_result: dict[str, Any] | None = None,
         deadline: SearchDeadline | None = None,
+        track_name: str | None = None,
+        artist_name: str | None = None,
     ) -> dict[str, Any] | None:
         """Coalesce identical record lookups with caller-local wait cancellation."""
         genius_candidates = (
@@ -61,11 +110,25 @@ class LyricsRecordLookupMixin:
             for item in genius_candidates[:5]
             if isinstance(item, dict)
         )
+        normalized_query = normalize_text(query)
+        normalized_track = normalize_text(track_name or "")
+        normalized_artist = normalize_text(artist_name or "")
         key = (
-            "lrclib-lookup",
-            normalize_text(query),
-            bool(require_lyrics),
-            genius_key,
+            (
+                "lrclib-lookup",
+                normalized_query,
+                bool(require_lyrics),
+                genius_key,
+            )
+            if not normalized_track and not normalized_artist
+            else (
+                "lrclib-lookup",
+                normalized_query,
+                bool(require_lyrics),
+                normalized_track,
+                normalized_artist,
+                genius_key,
+            )
         )
         # A cancellable caller must own its provider cancellation signal.
         # SingleFlight followers deliberately cannot cancel shared work, so
@@ -75,13 +138,17 @@ class LyricsRecordLookupMixin:
         )
 
         def execute_lookup(operation_cancel_event):
-            return self._run_find_lyrics_record_uncached(
-                query,
-                cancel_event=operation_cancel_event,
-                require_lyrics=require_lyrics,
-                genius_result=genius_result,
-                deadline=operation_deadline,
-            )
+            lookup_kwargs = {
+                "cancel_event": operation_cancel_event,
+                "require_lyrics": require_lyrics,
+                "genius_result": genius_result,
+                "deadline": operation_deadline,
+            }
+            if track_name:
+                lookup_kwargs["track_name"] = track_name
+            if artist_name:
+                lookup_kwargs["artist_name"] = artist_name
+            return self._run_find_lyrics_record_uncached(query, **lookup_kwargs)
 
         try:
             if cancel_event is not None:
@@ -105,15 +172,21 @@ class LyricsRecordLookupMixin:
         require_lyrics: bool,
         genius_result: dict[str, Any] | None,
         deadline: SearchDeadline,
+        track_name: str | None = None,
+        artist_name: str | None = None,
     ) -> dict[str, Any] | None:
         """Run one lookup with an explicit deadline across provider calls."""
-        return self._find_lyrics_record_uncached(
-            query,
-            cancel_event=cancel_event,
-            require_lyrics=require_lyrics,
-            genius_result=genius_result,
-            deadline=deadline,
-        )
+        lookup_kwargs = {
+            "cancel_event": cancel_event,
+            "require_lyrics": require_lyrics,
+            "genius_result": genius_result,
+            "deadline": deadline,
+        }
+        if track_name:
+            lookup_kwargs["track_name"] = track_name
+        if artist_name:
+            lookup_kwargs["artist_name"] = artist_name
+        return self._find_lyrics_record_uncached(query, **lookup_kwargs)
 
     def _find_lyrics_record_uncached(
         self,
@@ -123,6 +196,8 @@ class LyricsRecordLookupMixin:
         require_lyrics: bool = False,
         genius_result: dict[str, Any] | None = None,
         deadline: SearchDeadline | None = None,
+        track_name: str | None = None,
+        artist_name: str | None = None,
     ) -> dict[str, Any] | None:
         """Находит песню, кэширует ответ источника и возвращает метаданные с текстом."""
         if cancel_event is not None and cancel_event.is_set():
@@ -145,8 +220,13 @@ class LyricsRecordLookupMixin:
         if "deadline" in parser_parameters or accepts_extra_keywords:
             parser_kwargs["deadline"] = deadline
         terms = parser(query, **parser_kwargs)
-        track_name = terms.get("track_name")
-        artist_name = terms.get("artist_name")
+        track_name = str(track_name or terms.get("track_name") or "").strip() or None
+        artist_name = str(artist_name or terms.get("artist_name") or "").strip() or None
+        if track_name:
+            sanitized_query = sanitize_track_metadata(track_name, artist_name)
+            track_name = sanitized_query.canonical_title or track_name
+            artist_name = sanitized_query.canonical_artist or artist_name
+        terms = {**terms, "track_name": track_name, "artist_name": artist_name}
         lyric_fragment = terms.get("lyric_fragment")
         logger.info(
             "[LRCLIB][LOOKUP][START] query_fields=%s require_lyrics=%s",
@@ -193,6 +273,9 @@ class LyricsRecordLookupMixin:
                     continue
                 title = _clean_genius_metadata(candidate.get("title") or "")
                 artist = _clean_genius_metadata(candidate.get("artist") or "")
+                sanitized_candidate = sanitize_track_metadata(title, artist)
+                title = sanitized_candidate.canonical_title
+                artist = sanitized_candidate.canonical_artist or artist
                 match_score = float(
                     candidate.get("_match_score")
                     or _lyric_match_score(lyric_fragment, lyrics)
@@ -268,6 +351,9 @@ class LyricsRecordLookupMixin:
                     continue
                 title = _clean_genius_metadata(candidate.get("title") or "")
                 artist = _clean_genius_metadata(candidate.get("artist") or "")
+                sanitized_candidate = sanitize_track_metadata(title, artist)
+                title = sanitized_candidate.canonical_title
+                artist = sanitized_candidate.canonical_artist or artist
                 if not title or not artist:
                     continue
                 source_url = str(candidate.get("url") or "").strip()
@@ -346,6 +432,9 @@ class LyricsRecordLookupMixin:
                 for candidate in candidates[:10]:
                     title = _clean_genius_metadata(candidate.get("title") or "")
                     artist = _clean_genius_metadata(candidate.get("artist") or "")
+                    sanitized_candidate = sanitize_track_metadata(title, artist)
+                    title = sanitized_candidate.canonical_title
+                    artist = sanitized_candidate.canonical_artist or artist
                     if not title or not artist:
                         genius_candidates_rejected += 1
                         continue
@@ -354,11 +443,9 @@ class LyricsRecordLookupMixin:
                         None, _normalise(track_name), _normalise(title)
                     ).ratio()
                     artist_score = (
-                        SequenceMatcher(
-                            None, _normalise(artist_name), _normalise(artist)
-                        ).ratio()
-                        if artist_name
-                        else 1.0
+                        1.0
+                        if not artist_name or _artists_compatible(artist_name, artist)
+                        else _artist_name_similarity(artist_name, artist)
                     )
 
                     if artist_name:
@@ -607,6 +694,9 @@ class LyricsRecordLookupMixin:
                     return None
                 title = _clean_genius_metadata(candidate.get("title") or "")
                 artist = _clean_genius_metadata(candidate.get("artist") or "")
+                sanitized_candidate = sanitize_track_metadata(title, artist)
+                title = sanitized_candidate.canonical_title
+                artist = sanitized_candidate.canonical_artist or artist
                 if not title or not artist:
                     logger.info(
                         "[LRCLIB][LOOKUP][GENIUS_CANDIDATE_SKIPPED] "
@@ -686,6 +776,9 @@ class LyricsRecordLookupMixin:
                     record.get("trackName") or record.get("name") or ""
                 ).strip()
                 actual_artist = str(record.get("artistName") or "").strip()
+                actual_title = sanitize_track_metadata(
+                    actual_title, actual_artist
+                ).canonical_title
                 title_score = (
                     SequenceMatcher(
                         None, _normalise(title_query), _normalise(actual_title)
@@ -694,11 +787,9 @@ class LyricsRecordLookupMixin:
                     else 1.0
                 )
                 artist_score = (
-                    SequenceMatcher(
-                        None, _normalise(artist_name), _normalise(actual_artist)
-                    ).ratio()
-                    if artist_name
-                    else 1.0
+                    1.0
+                    if not artist_name or _artists_compatible(artist_name, actual_artist)
+                    else _artist_name_similarity(artist_name, actual_artist)
                 )
                 combined_query = bool(
                     title_query
@@ -838,26 +929,50 @@ class LyricsRecordLookupMixin:
             )
             return None
 
-        # Разные LRCLIB ID могут описывать один и тот же трек/исполнителя
-        # (сингл, альбом, ремастер). Такие релизы не являются неоднозначностью.
-        unique_ranked: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        # Разные LRCLIB ID и варианты записи фиттов могут описывать одну песню.
+        # Объединяем такие записи до проверки неоднозначности.
+        unique_ranked: list[tuple[float, dict[str, Any]]] = []
         for score, item in ranked:
-            key = (
-                _normalise(str(item.get("artistName") or "")),
-                _normalise(str(item.get("trackName") or item.get("name") or "")),
-            )
-            previous = unique_ranked.get(key)
-            if (
-                previous is None
-                or score > previous[0]
-                or (
-                    score == previous[0]
-                    and _lyrics_payload_quality(item)
-                    > _lyrics_payload_quality(previous[1])
+            item_artist = str(item.get("artistName") or "")
+            item_title = str(item.get("trackName") or item.get("name") or "")
+            item_metadata = sanitize_track_metadata(item_title, item_artist)
+            normalized_title = _normalise(item_metadata.canonical_title)
+            duplicate_index = None
+            item_lyrics = self._plain_lyrics(item)
+            for index, (_existing_score, existing_item) in enumerate(unique_ranked):
+                existing_artist = str(existing_item.get("artistName") or "")
+                existing_title_raw = str(
+                    existing_item.get("trackName") or existing_item.get("name") or ""
                 )
-            ):
-                unique_ranked[key] = (score, item)
-        ranked = list(unique_ranked.values())
+                existing_metadata = sanitize_track_metadata(
+                    existing_title_raw, existing_artist
+                )
+                existing_title = _normalise(existing_metadata.canonical_title)
+                same_title_and_collaborator = bool(
+                    normalized_title and existing_title
+                    and normalized_title == existing_title
+                    and _artists_compatible(item_artist, existing_artist)
+                )
+                existing_lyrics = self._plain_lyrics(existing_item)
+                same_lyrics = bool(
+                    item_lyrics and existing_lyrics
+                    and SequenceMatcher(
+                        None, _normalise(item_lyrics), _normalise(existing_lyrics)
+                    ).ratio() >= 0.85
+                )
+                if same_title_and_collaborator or same_lyrics:
+                    duplicate_index = index
+                    break
+            if duplicate_index is None:
+                unique_ranked.append((score, item))
+                continue
+            previous_score, previous_item = unique_ranked[duplicate_index]
+            selected_item = (
+                item if _lyrics_payload_quality(item) > _lyrics_payload_quality(previous_item)
+                else previous_item
+            )
+            unique_ranked[duplicate_index] = (max(score, previous_score), selected_item)
+        ranked = unique_ranked
         ranked.sort(key=lambda item: item[0], reverse=True)
         if (
             len(ranked) > 1

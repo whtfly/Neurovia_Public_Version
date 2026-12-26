@@ -8,7 +8,6 @@ from telebot import TeleBot
 from groq import Groq
 
 from core.bot import configure_bot_commands
-from core.bot_status import BotStatusSync
 from core.lifecycle_client import LifecycleClient
 from core.maintenance import set_maintenance_mode
 from core.task_supervisor import TaskSupervisor
@@ -48,7 +47,6 @@ class Application:
         quota_alert_supervisor: TaskSupervisor | None = None,
         quota_alert_executor=None,
         on_quota_alert_shutdown=None,
-        bot_status_sync: BotStatusSync | None = None,
     ):
         self.bot = bot
         self.groq_client = groq_client
@@ -62,9 +60,6 @@ class Application:
         self.quota_alert_executor = quota_alert_executor
         self.on_quota_alert_shutdown = on_quota_alert_shutdown
         self.cancel_music_search = cancel_music_search
-        self.bot_status_sync = bot_status_sync
-        self._telegram_identity_ready = False
-        self._status_lock = threading.RLock()
 
         self._shutdown_event = threading.Event()
         self._shutdown_reason = None
@@ -77,10 +72,7 @@ class Application:
 
     def set_maintenance(self, enabled: bool) -> None:
         """Приостанавливает пользовательские обработчики, не отключая бота и контроллер."""
-        with self._status_lock:
-            self._maintenance_state = set_maintenance_mode(enabled)
-            if self.bot_status_sync is not None and self._telegram_identity_ready:
-                self.bot_status_sync.sync("maintenance" if enabled else "online")
+        self._maintenance_state = set_maintenance_mode(enabled)
         if enabled and self.cancel_music_search is not None:
             try:
                 self.cancel_music_search(None, wait_timeout=5.0)
@@ -160,14 +152,6 @@ class Application:
                 try:
                     if not startup_announced:
                         bot_identity = initialize_bot_identity(self.bot)
-                        with self._status_lock:
-                            self._telegram_identity_ready = True
-                            if self.bot_status_sync is not None:
-                                self.bot_status_sync.sync(
-                                    "maintenance"
-                                    if self._maintenance_state.get("enabled")
-                                    else "online"
-                                )
                         if self._startup_cancelled():
                             break
                         if not commands_registered:
@@ -286,9 +270,6 @@ class Application:
             if polling_monitor is not None:
                 polling_monitor.close()
             self._shutdown_component("Lifecycle IPC", self._lifecycle_client.stop)
-            with self._status_lock:
-                if self.bot_status_sync is not None:
-                    self.bot_status_sync.sync("offline")
             if self._shutdown_reason:
                 logger.warning(
                     "Application shutdown path entered | source=%s",

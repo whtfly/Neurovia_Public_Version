@@ -1,9 +1,15 @@
 """Execution phase of the Telegram music download workflow."""
 
 import os
+import re
 import time
 import uuid
 from pathlib import Path
+
+from music.application.metadata_enrichment import select_ai_artist_for_title
+from music.domain.metadata_sanitizer import clean_artist_name, sanitize_track_metadata
+from music.domain.models.search_deadline import SearchDeadline
+from music.domain.text_normalization import normalize_match_text
 
 from music.presentation.telegram.music_download_outcome import MusicDownloadOutcomeMixin
 from music.presentation.telegram.music_download_provider import (
@@ -17,6 +23,65 @@ class MusicDownloadExecutionMixin(
     MusicDownloadOutcomeMixin,
 ):
     """Run provider download, Telegram upload, and resource cleanup."""
+
+    @staticmethod
+    def _is_retryable_upload_error(exc: BaseException) -> bool:
+        """Retry only errors proving that the Telegram connection was not established."""
+        error_types = {cls.__name__ for cls in type(exc).__mro__}
+        if any(
+            "ReadTimeout" in error_type or "WriteTimeout" in error_type
+            for error_type in error_types
+        ):
+            # Once request/response I/O may have started, delivery is ambiguous.
+            return False
+
+        message = str(exc).casefold()
+        if any(
+            marker in message
+            for marker in (
+                "read timed out",
+                "read operation timed out",
+                "readtimeout",
+                "write timed out",
+                "write operation timed out",
+                "writetimeout",
+            )
+        ):
+            return False
+
+        return bool(
+            error_types.intersection(
+                {
+                    "ConnectTimeout",
+                    "NewConnectionError",
+                }
+            )
+        )
+
+    @staticmethod
+    def _track_metadata(track: dict):
+        """Prefer canonical identity over raw provider titles for delivery metadata."""
+        canonical_title = str(track.get("canonical_title") or "").strip()
+        title = canonical_title or str(
+            track.get("display_title") or track.get("title") or ""
+        ).strip()
+        version_label = str(track.get("version_label") or "").strip()
+        if (
+            canonical_title
+            and version_label
+            and version_label.casefold() not in canonical_title.casefold()
+        ):
+            title = f"{canonical_title} ({version_label})"
+        artist = (
+            track.get("canonical_artist")
+            or track.get("display_artist")
+            or track.get("artist")
+        )
+        return sanitize_track_metadata(
+            title,
+            artist,
+            preserve_parsed_artist=not bool(canonical_title),
+        )
 
     def _send_upload_chat_action_safely(
         self,
@@ -34,6 +99,246 @@ class MusicDownloadExecutionMixin(
                 session.session_id,
                 attempt_id,
                 exc_info=True,
+            )
+
+    @staticmethod
+    def _safe_filename_component(value: object, fallback: str) -> str:
+        """Reduce provider metadata to a bounded filename component."""
+        component = re.sub(
+            r"[^A-Za-zА-Яа-яЁё0-9._-]+",
+            "_",
+            str(value or ""),
+        ).strip("._-")
+        component = component[:32].rstrip("._-")
+        return component or fallback
+
+    @staticmethod
+    def _set_track_artist(track: dict, artist: object, source: str) -> bool:
+        """Apply one confirmed artist to provider, ID3, and Telegram metadata."""
+        cleaned = clean_artist_name(artist)
+        if not cleaned:
+            return False
+        metadata = sanitize_track_metadata(
+            track.get("canonical_title")
+            or track.get("display_title")
+            or track.get("title"),
+            cleaned,
+            preserve_parsed_artist=not bool(track.get("canonical_title")),
+        )
+        track.update(
+            {
+                "artist": cleaned,
+                "raw_artist": cleaned,
+                "canonical_artist": metadata.canonical_artist or cleaned,
+                "display_artist": metadata.display_artist or cleaned,
+                "artist_verified": True,
+                "artist_enriched_from": source,
+            }
+        )
+        return True
+
+    def _artist_from_lyrics_resolution(
+        self,
+        track: dict,
+        session: MusicSearchSession,
+    ) -> str | None:
+        """Reuse the already-resolved lyric identity when the audio title is exact."""
+        target_title = self._track_metadata(track).canonical_title
+        target_key = normalize_match_text(target_title)
+        if not target_key:
+            return None
+
+        matching_artists: dict[str, str] = {}
+        for candidate in session.candidates:
+            if not isinstance(candidate, dict):
+                continue
+            if (
+                candidate.get("_llm_resolved") is True
+                and candidate.get("_lrclib_verified") is not True
+                and candidate.get("_catalog_confirmed") is not True
+            ):
+                continue
+            candidate_artist = clean_artist_name(
+                candidate.get("canonical_artist") or candidate.get("artist")
+            )
+            if not candidate_artist:
+                continue
+            candidate_title = sanitize_track_metadata(
+                candidate.get("canonical_title")
+                or candidate.get("display_title")
+                or candidate.get("title"),
+                candidate_artist,
+                preserve_parsed_artist=not bool(candidate.get("canonical_title")),
+            ).canonical_title
+            if normalize_match_text(candidate_title) != target_key:
+                continue
+            artist_key = normalize_match_text(candidate_artist)
+            matching_artists[artist_key] = candidate_artist
+
+        if len(matching_artists) != 1:
+            return None
+        return next(iter(matching_artists.values()))
+
+    def _enrich_missing_track_artist(
+        self,
+        track: dict,
+        session: MusicSearchSession,
+    ) -> None:
+        """Recover a missing artist from session evidence, LRCLIB, then bounded AI."""
+        if clean_artist_name(
+            track.get("canonical_artist") or track.get("artist")
+        ):
+            return
+        resolution_artist = self._artist_from_lyrics_resolution(track, session)
+        if resolution_artist and self._set_track_artist(
+            track, resolution_artist, "lyrics_resolution"
+        ):
+            self._logger.info(
+                "[MUSIC][DOWNLOAD][ARTIST_RECOVERED] source=lyrics_resolution"
+            )
+            return
+
+        title = str(
+            track.get("canonical_title")
+            or track.get("display_title")
+            or track.get("title")
+            or ""
+        ).strip()
+        if not title or session.cancel_event.is_set():
+            return
+
+        lyrics_service = getattr(self, "_lyrics_service", None)
+        ai_client_configured = bool(getattr(lyrics_service, "client", None))
+        resolver_models = getattr(
+            lyrics_service, "_groq_lyrics_resolver_models", ()
+        )
+        self._logger.info(
+            "[MUSIC][DOWNLOAD][ARTIST_ENRICHMENT_STARTED] "
+            "title=%r source=%s lyrics_service=%s ai_client=%s ai_models=%s",
+            title,
+            track.get("source", "unknown"),
+            lyrics_service is not None,
+            ai_client_configured,
+            len(resolver_models) if isinstance(resolver_models, (tuple, list)) else 0,
+        )
+        find_record = getattr(lyrics_service, "find_lyrics_record", None)
+        if callable(find_record):
+            try:
+                record = find_record(
+                    title,
+                    cancel_event=session.cancel_event,
+                    require_lyrics=False,
+                    deadline=SearchDeadline.after(1.5),
+                    track_name=title,
+                )
+            except Exception:
+                record = None
+                self._logger.debug(
+                    "[MUSIC][DOWNLOAD][ARTIST_LOOKUP_FAILED]",
+                    exc_info=True,
+                )
+            if not isinstance(record, dict):
+                self._logger.info(
+                    "[MUSIC][DOWNLOAD][ARTIST_LRCLIB_MISS] title=%r",
+                    title,
+                )
+            if (
+                isinstance(record, dict)
+                and str(record.get("id") or "").strip()
+                and not session.cancel_event.is_set()
+            ):
+                record_title = str(
+                    record.get("trackName") or record.get("title") or ""
+                ).strip()
+                record_artist = clean_artist_name(
+                    record.get("artistName") or record.get("artist")
+                )
+                if (
+                    record_artist
+                    and normalize_match_text(
+                        sanitize_track_metadata(
+                            record_title, record_artist
+                        ).canonical_title
+                    )
+                    == normalize_match_text(
+                        sanitize_track_metadata(
+                            title, preserve_parsed_artist=False
+                        ).canonical_title
+                    )
+                    and self._set_track_artist(
+                        track, record_artist, "lyrics_catalog"
+                    )
+                ):
+                    self._logger.info(
+                        "[MUSIC][DOWNLOAD][ARTIST_RECOVERED] source=lyrics_catalog"
+                    )
+                    return
+
+        resolve_artist = getattr(
+            lyrics_service, "resolve_artist_for_track_title", None
+        )
+        if session.cancel_event.is_set():
+            self._logger.info(
+                "[MUSIC][DOWNLOAD][ARTIST_AI_SKIPPED] reason=session_cancelled"
+            )
+            return
+        if not callable(resolve_artist):
+            self._logger.warning(
+                "[MUSIC][DOWNLOAD][ARTIST_AI_SKIPPED] "
+                "reason=resolver_unavailable lyrics_service=%s",
+                lyrics_service is not None,
+            )
+            return
+        clues = getattr(session, "clues", None)
+        query_hint = (
+            " ".join(str(clue).strip() for clue in clues[-2:] if str(clue).strip())
+            if isinstance(clues, list)
+            else ""
+        )
+        try:
+            resolution = resolve_artist(
+                title,
+                query_hint=query_hint,
+                cancel_event=session.cancel_event,
+                deadline=SearchDeadline.after(1.8),
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "[MUSIC][DOWNLOAD][ARTIST_AI_RESOLUTION_FAILED] "
+                "title=%r error_type=%s",
+                title,
+                type(exc).__name__,
+            )
+            return
+        if session.cancel_event.is_set():
+            return
+        artist = select_ai_artist_for_title(title, resolution)
+        if artist and self._set_track_artist(track, artist, "title_llm"):
+            self._logger.info(
+                "[MUSIC][DOWNLOAD][ARTIST_RECOVERED] "
+                "source=title_llm artist=%r title=%r",
+                artist,
+                title,
+            )
+        else:
+            self._logger.warning(
+                "[MUSIC][DOWNLOAD][ARTIST_AI_UNRESOLVED] "
+                "title=%r response_received=%s confidence=%s response_title_match=%s "
+                "client_configured=%s model_count=%s",
+                title,
+                isinstance(resolution, dict),
+                str(resolution.get("confidence") or "missing")
+                if isinstance(resolution, dict)
+                else "missing",
+                bool(
+                    isinstance(resolution, dict)
+                    and normalize_match_text(resolution.get("title") or "")
+                    == normalize_match_text(title)
+                ),
+                ai_client_configured,
+                len(resolver_models)
+                if isinstance(resolver_models, (tuple, list))
+                else 0,
             )
 
     @staticmethod
@@ -67,8 +372,20 @@ class MusicDownloadExecutionMixin(
         attempt_id: int,
     ) -> tuple[object | None, bool]:
         """Send a cached Telegram file_id; return whether the cache path handled delivery."""
-        if not self._is_current(chat_id, session):
+        if not self._is_current(chat_id, session) or session.upload_delivery_confirmed:
             return None, True
+        metadata = self._track_metadata(track)
+        send_title = metadata.display_title
+        send_artist = clean_artist_name(metadata.display_artist)
+        track = {
+            **track,
+            "title": send_title,
+            "artist": send_artist,
+            "canonical_title": metadata.canonical_title,
+            "canonical_artist": metadata.canonical_artist,
+            "display_title": send_title,
+            "display_artist": send_artist,
+        }
         if not self._acquire_session_slot(
             self._music_upload_semaphore, session, timeout=20.0
         ):
@@ -104,18 +421,51 @@ class MusicDownloadExecutionMixin(
                         self._sessions.get(self._session_storage_key(chat_id, session))
                         is not session
                         or session.cancel_event.is_set()
+                        or session.upload_delivery_confirmed
                     ):
                         return None, True
                     session.upload_in_progress = True
                 try:
                     upload_started = True
-                    sent_audio = self._bot.send_audio(
-                        chat_id,
-                        audio=file_id,
-                        title=track.get("title"),
-                        performer=track.get("artist"),
-                        timeout=90,
-                    )
+                    try:
+                        sent_audio = self._bot.send_audio(
+                            chat_id,
+                            audio=file_id,
+                            title=send_title,
+                            performer=send_artist,
+                            timeout=60,
+                        )
+                    except Exception as upload_error:
+                        if (
+                            self._is_invalid_cached_file_id(upload_error)
+                            or not self._is_retryable_upload_error(upload_error)
+                            or session.cancel_event.is_set()
+                            or not self._is_current(chat_id, session)
+                        ):
+                            raise
+                        self._logger.warning(
+                            "[MUSIC][CACHE][UPLOAD_NETWORK_RETRY] "
+                            "trace_id=%s chat=%s search=%s attempt=%s",
+                            session.trace_id,
+                            chat_id,
+                            session.session_id,
+                            attempt_id,
+                        )
+                        if session.cancel_event.is_set():
+                            raise
+                        if session.cancel_event.wait(1.0):
+                            raise
+                        if session.cancel_event.is_set() or not self._is_current(
+                            chat_id, session
+                        ):
+                            raise
+                        sent_audio = self._bot.send_audio(
+                            chat_id,
+                            audio=file_id,
+                            title=send_title,
+                            performer=send_artist,
+                            timeout=60,
+                        )
                     if sent_audio is None:
                         raise RuntimeError(
                             "Telegram did not return an upload confirmation."
@@ -136,8 +486,10 @@ class MusicDownloadExecutionMixin(
                                     "id": str(
                                         track.get("id") or track.get("track_id") or ""
                                     ),
-                                    "artist": str(track.get("artist") or "").strip(),
-                                    "title": str(track.get("title") or "").strip(),
+                                    "artist": send_artist or "",
+                                    "title": send_title,
+                                    "canonical_artist": metadata.canonical_artist or "",
+                                    "canonical_title": metadata.canonical_title,
                                 }
                             ]
                             session.phase = "completed"
@@ -205,8 +557,6 @@ class MusicDownloadExecutionMixin(
                 attempt_id,
             )
         except Exception as exc:
-            # Telegram already confirmed delivery. A follow-up UI failure must
-            # never make this track selectable for an automatic duplicate.
             try:
                 self._handle_download_execution_error(
                     chat_id,
@@ -241,14 +591,29 @@ class MusicDownloadExecutionMixin(
         attempt_id = 0
 
         try:
-            if not self._is_current(chat_id, session):
+            if not self._is_current(chat_id, session) or session.upload_delivery_confirmed:
                 return
+
+            self._enrich_missing_track_artist(track, session)
+            metadata = self._track_metadata(track)
+            send_title = metadata.display_title
+            send_artist = clean_artist_name(metadata.display_artist)
+            track = {
+                **track,
+                "title": send_title,
+                "artist": send_artist,
+                "canonical_title": metadata.canonical_title,
+                "canonical_artist": metadata.canonical_artist,
+                "display_title": send_title,
+                "display_artist": send_artist,
+            }
 
             with self._sessions_lock:
                 if (
                     self._sessions.get(self._session_storage_key(chat_id, session))
                     is not session
                     or session.cancel_event.is_set()
+                    or session.upload_delivery_confirmed
                 ):
                     return
                 session.download_attempts += 1
@@ -283,10 +648,17 @@ class MusicDownloadExecutionMixin(
                     if cache_path_handled:
                         return
 
-            # Session ID plus the monotonic attempt counter makes every
-            # download namespace unique, even for rapid retries in one second.
+            title_component = self._safe_filename_component(
+                track.get("display_title") or track.get("title"),
+                "track",
+            )
+            artist_component = self._safe_filename_component(
+                track.get("display_artist") or track.get("artist"),
+                "artist",
+            )
             base_path = Path(self._config.TEMP_DIR) / (
-                f"dl_{chat_id}_{session.session_id}_{attempt_id}_{uuid.uuid4().hex[:8]}"
+                f"dl_{chat_id}_{session.session_id}_{attempt_id}_"
+                f"{title_component}_{artist_component}_{uuid.uuid4().hex[:8]}"
             )
             self._logger.info(
                 "[MUSIC][DOWNLOAD][ATTEMPT] trace_id=%s chat=%s user=%s search=%s attempt=%s",
@@ -450,10 +822,42 @@ class MusicDownloadExecutionMixin(
                             session.audio_results,
                         )
                     else:
-                        session.phase = "awaiting_clue"
-                        session.awaiting_clue_expires_at = (
-                            time.monotonic() + self._awaiting_clue_ttl_seconds
-                        )
+                        with session.ui_lock:
+                            if (
+                                not self._is_current(chat_id, session)
+                                or session.cancel_event.is_set()
+                            ):
+                                return
+                            session.results_message_id = None
+                            activate_awaiting_clue = getattr(
+                                self, "_activate_awaiting_clue", None
+                            )
+                            if callable(activate_awaiting_clue):
+                                try:
+                                    activate_awaiting_clue(
+                                        chat_id,
+                                        session,
+                                        send_prompt=False,
+                                    )
+                                except Exception:
+                                    self._logger.warning(
+                                        "[MUSIC][SESSION][CLUE_MODE_ACTIVATION_FAILED] "
+                                        "chat=%s session=%s",
+                                        chat_id,
+                                        session.session_id,
+                                        exc_info=True,
+                                    )
+                                    session.phase = "awaiting_clue"
+                                    session.awaiting_clue_expires_at = (
+                                        time.monotonic()
+                                        + self._awaiting_clue_ttl_seconds
+                                    )
+                            else:
+                                session.phase = "awaiting_clue"
+                                session.awaiting_clue_expires_at = (
+                                    time.monotonic()
+                                    + self._awaiting_clue_ttl_seconds
+                                )
                         self._logger.warning(
                             "Скачивание не удалось, альтернативных источников нет. Чат: %s, поиск: %s.",
                             chat_id,
@@ -465,12 +869,10 @@ class MusicDownloadExecutionMixin(
                             "Источник выбранной песни недоступен, "
                             "а других вариантов не осталось. Пришли другую строчку "
                             "или уточни исполнителя — попробую найти другой источник.",
-                            track_results=True,
+                            track_results=False,
                         )
                 return
 
-            # A reset/cancel between download completion and upload must
-            # prevent the audio from being sent.
             if not self._is_current(chat_id, session):
                 return
 
@@ -513,10 +915,6 @@ class MusicDownloadExecutionMixin(
 
             try:
                 with file_path.open("rb") as audio:
-                    # Serialize only this session's final validity check and
-                    # Telegram upload with cancellation/reset. Other users'
-                    # sessions remain free to progress while this upload waits
-                    # on the network.
                     with session.upload_lock:
                         with self._sessions_lock:
                             if (
@@ -525,11 +923,9 @@ class MusicDownloadExecutionMixin(
                                 )
                                 is not session
                                 or session.cancel_event.is_set()
+                                or session.upload_delivery_confirmed
                             ):
                                 return
-                            # Cancellation uses the same lock. Once this flag is
-                            # visible, the caller can accurately report that an
-                            # in-flight Telegram upload may still complete.
                             session.upload_in_progress = True
                         self._logger.info(
                             "[MUSIC][UPLOAD][START] trace_id=%s chat=%s user=%s search=%s attempt=%s size_bytes=%s",
@@ -542,20 +938,50 @@ class MusicDownloadExecutionMixin(
                         )
                         upload_started = True
                         try:
-                            sent_audio = self._bot.send_audio(
-                                chat_id,
-                                audio=audio,
-                                title=track.get("title"),
-                                performer=track.get("artist"),
-                                timeout=90,
-                            )
+                            try:
+                                sent_audio = self._bot.send_audio(
+                                    chat_id,
+                                    audio=audio,
+                                    title=send_title,
+                                    performer=send_artist,
+                                    timeout=60,
+                                )
+                            except Exception as upload_error:
+                                if not self._is_retryable_upload_error(upload_error):
+                                    raise
+                                if (
+                                    session.cancel_event.is_set()
+                                    or not self._is_current(chat_id, session)
+                                ):
+                                    raise
+                                self._logger.warning(
+                                    "[MUSIC][UPLOAD][NETWORK_RETRY] "
+                                    "trace_id=%s chat=%s search=%s attempt=%s",
+                                    session.trace_id,
+                                    chat_id,
+                                    session.session_id,
+                                    attempt_id,
+                                )
+                                audio.seek(0)
+                                if session.cancel_event.is_set():
+                                    raise
+                                if session.cancel_event.wait(1.0):
+                                    raise
+                                if session.cancel_event.is_set() or not self._is_current(
+                                    chat_id, session
+                                ):
+                                    raise
+                                sent_audio = self._bot.send_audio(
+                                    chat_id,
+                                    audio=audio,
+                                    title=send_title,
+                                    performer=send_artist,
+                                    timeout=60,
+                                )
                             if sent_audio is None:
                                 raise RuntimeError(
                                     "Telegram did not return an upload confirmation."
                                 )
-                            # A returned Telegram Message confirms delivery.
-                            # Set this before optional metadata/cache work so a
-                            # later exception can never re-enable duplicate retry.
                             upload_confirmed = True
                             with self._sessions_lock:
                                 session.upload_delivery_confirmed = True
@@ -566,8 +992,6 @@ class MusicDownloadExecutionMixin(
                                     )
                                     is session
                                 ):
-                                    # Never leave a confirmed track selectable if
-                                    # optional Telegram metadata access later fails.
                                     session.audio_results.clear()
                                     session.results_message_id = None
                                     session.candidates = [
@@ -577,12 +1001,10 @@ class MusicDownloadExecutionMixin(
                                                 or track.get("track_id")
                                                 or ""
                                             ),
-                                            "artist": str(
-                                                track.get("artist") or ""
-                                            ).strip(),
-                                            "title": str(
-                                                track.get("title") or ""
-                                            ).strip(),
+                                            "artist": send_artist or "",
+                                            "title": send_title,
+                                            "canonical_artist": metadata.canonical_artist or "",
+                                            "canonical_title": metadata.canonical_title,
                                         }
                                     ]
                                     session.phase = "completed"
@@ -639,13 +1061,21 @@ class MusicDownloadExecutionMixin(
             )
 
         finally:
-            # Remove both the original download and the converted MP3,
-            # including partial files left after cancellation.
-            for prefix in download_prefixes:
-                for candidate in Path(self._config.TEMP_DIR).glob(f"{prefix.name}*"):
+            temp_dir = Path(self._config.TEMP_DIR)
+            if temp_dir.is_dir():
+                for prefix in download_prefixes:
                     try:
-                        candidate.unlink(missing_ok=True)
+                        for candidate in temp_dir.iterdir():
+                            if candidate.name.startswith(prefix.name) and (
+                                candidate.is_file() or candidate.is_symlink()
+                            ):
+                                try:
+                                    candidate.unlink(missing_ok=True)
+                                except OSError:
+                                    self._logger.warning(
+                                        "Не удалось удалить временный музыкальный файл.",
+                                    )
                     except OSError:
                         self._logger.warning(
-                            "Не удалось удалить временный музыкальный файл.",
+                            "Не удалось очистить каталог временных музыкальных файлов.",
                         )

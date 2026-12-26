@@ -41,7 +41,6 @@ class MusicLyricsPresenter:
         scope_key: tuple[int, int],
         session: MusicSearchSession,
         record: dict,
-        mode: str,
         *,
         message_id: int | None = None,
     ) -> bool:
@@ -56,7 +55,7 @@ class MusicLyricsPresenter:
             self._log_lyrics_event(
                 chat_id,
                 actor_id,
-                "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                "lyrics_lookup",
                 "not_found",
                 session=session,
                 track_id=str(record.get("id") or "-"),
@@ -75,7 +74,7 @@ class MusicLyricsPresenter:
             self._log_lyrics_event(
                 chat_id,
                 actor_id,
-                "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                "lyrics_lookup",
                 "failed",
                 session=session,
                 reason="lyrics_record_missing_id",
@@ -94,17 +93,7 @@ class MusicLyricsPresenter:
             }
         ]
         first_page = 0
-        if mode == "lyrics":
-            self._music_pending.pop(scope_key, None)
-        else:
-            terms = record.get("_query_terms") or {}
-            fragment = terms.get("lyric_fragment")
-            if fragment:
-                normalized_fragment = " ".join(fragment.casefold().split())
-                for index, page in enumerate(pages):
-                    if normalized_fragment in " ".join(page.casefold().split()):
-                        first_page = min(index + 1, len(pages) - 1)
-                        break
+        self._music_pending.pop(scope_key, None)
 
         with session.ui_lock:
             if session.cancel_event.is_set():
@@ -117,7 +106,6 @@ class MusicLyricsPresenter:
                     f"{record.get('artistName') or 'Неизвестный исполнитель'} — "
                     f"{record.get('trackName') or 'Без названия'}"
                 ),
-                mode or "lyrics",
                 last_page=first_page,
             )
             self._show_lyrics_page(
@@ -150,7 +138,7 @@ class MusicLyricsPresenter:
         self._log_lyrics_event(
             chat_id,
             actor_id,
-            "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+            "lyrics_lookup",
             "success",
             session=session,
             track_id=track_id,

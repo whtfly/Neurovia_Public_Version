@@ -42,7 +42,7 @@ def test_only_supported_modes_can_be_saved():
     manager = ModeManager()
 
     try:
-        manager.set(123, "guess")
+        manager.set(123, "continue")
     except ValueError:
         pass
     else:

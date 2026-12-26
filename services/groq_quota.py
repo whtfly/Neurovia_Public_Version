@@ -91,6 +91,16 @@ class GroqQuotaManager:
                 "audio_day": config.GROQ_WHISPER_AUDIO_SECONDS_PER_DAY,
             },
         }
+        lyrics_resolver_model = getattr(
+            config, "GROQ_LYRICS_RESOLVER_MODEL", config.GROQ_CHAT_MODEL
+        )
+        if lyrics_resolver_model and lyrics_resolver_model not in limits:
+            limits[lyrics_resolver_model] = {
+                "rpm": config.GROQ_CHAT_RPM,
+                "rpd": config.GROQ_CHAT_RPD,
+                "tpm": config.GROQ_CHAT_TPM,
+                "tpd": config.GROQ_CHAT_TPD,
+            }
         return cls(
             SQLiteGroqQuotaStore(database_path),
             limits,

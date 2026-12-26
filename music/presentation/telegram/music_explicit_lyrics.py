@@ -9,7 +9,7 @@ from music.presentation.telegram.session import MusicSearchSession
 
 
 class MusicExplicitLyricsWorkflow:
-    """Resolve a lyrics-mode request without starting audio discovery."""
+    """Resolve a lyrics request without starting audio discovery."""
 
     def __init__(
         self,
@@ -48,10 +48,9 @@ class MusicExplicitLyricsWorkflow:
         session: MusicSearchSession,
         query: str,
     ) -> None:
-        """Resolve a lyrics-mode refinement without entering audio discovery."""
+        """Resolve a lyrics refinement without entering audio discovery."""
         actor_id = session.owner_id
         scope_key = self._session_key(chat_id, actor_id)
-        mode = session.lyrics_mode
         self._set_session_id(session.session_id)
 
         def worker() -> None:
@@ -77,7 +76,7 @@ class MusicExplicitLyricsWorkflow:
                     ):
                         terminal_message_attempted = True
                         delivered = self._deliver_lyrics_record(
-                            chat_id, actor_id, scope_key, session, record, mode
+                            chat_id, actor_id, scope_key, session, record
                         )
                         if delivered:
                             return
@@ -132,6 +131,42 @@ class MusicExplicitLyricsWorkflow:
                         for candidate in candidates
                         if keep_unrejected(candidate)
                     ]
+                if not candidates:
+                    resolve_lyric_candidates = getattr(
+                        self._lyrics_service, "resolve_lyric_candidates", None
+                    )
+                    if callable(resolve_lyric_candidates):
+                        try:
+                            llm_candidates = resolve_lyric_candidates(
+                                query,
+                                rejected_tracks=session.rejected_tracks,
+                                cancel_event=session.cancel_event,
+                            ) or []
+                        except Exception:
+                            self._logger.debug(
+                                "[MUSIC][LYRICS][EXPLICIT_LLM_RESOLVER_FAILED] "
+                                "trace_id=%s chat=%s session=%s",
+                                session.trace_id,
+                                chat_id,
+                                session.session_id,
+                            )
+                            llm_candidates = []
+                        for item in llm_candidates[:3]:
+                            if not isinstance(item, dict) or not item.get("_lrclib_verified"):
+                                continue
+                            candidate_record = item.get("_lrclib_record")
+                            if not isinstance(candidate_record, dict):
+                                continue
+                            artist = str(item.get("artist") or "").strip()
+                            title = str(item.get("title") or "").strip()
+                            if (
+                                artist
+                                and title
+                                and keep_unrejected((artist, title, "LRCLIB", candidate_record))
+                            ):
+                                candidates.append(
+                                    (artist, title, "LRCLIB", candidate_record)
+                                )
                 if not self._is_current(chat_id, session):
                     return
                 if (
@@ -145,7 +180,6 @@ class MusicExplicitLyricsWorkflow:
                         scope_key,
                         session,
                         candidates[0][3],
-                        mode,
                     )
                     if not delivered:
                         terminal_message_attempted = False
@@ -191,9 +225,7 @@ class MusicExplicitLyricsWorkflow:
                     self._log_lyrics_event(
                         chat_id,
                         actor_id,
-                        "lyrics_lookup"
-                        if mode == "lyrics"
-                        else "lyrics_continue_lookup",
+                        "lyrics_lookup",
                         "ambiguous",
                         session=session,
                         reason="user_selection_required",
@@ -207,13 +239,14 @@ class MusicExplicitLyricsWorkflow:
                     chat_id,
                     session,
                     "Не удалось найти текст песни. Попробуй ещё раз: напиши название песни и исполнителя или отправь несколько слов из её текста.",
+                    track_message=False,
                 )
                 if sent_message is None:
                     return
                 self._log_lyrics_event(
                     chat_id,
                     actor_id,
-                    "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                    "lyrics_lookup",
                     "not_found",
                     session=session,
                     reason="no_confident_lyrics_match",
@@ -232,7 +265,7 @@ class MusicExplicitLyricsWorkflow:
                 self._log_lyrics_event(
                     chat_id,
                     actor_id,
-                    "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                    "lyrics_lookup",
                     "failed",
                     session=session,
                     reason="lyrics_refinement_failed",
@@ -263,7 +296,7 @@ class MusicExplicitLyricsWorkflow:
             self._log_lyrics_event(
                 chat_id,
                 actor_id,
-                "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                "lyrics_lookup",
                 "failed",
                 session=session,
                 reason="music_worker_rejected",

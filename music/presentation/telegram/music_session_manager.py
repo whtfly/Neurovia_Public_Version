@@ -79,6 +79,40 @@ class MusicSessionManager:
         # Anonymous operations must not share a mutable chat-level session.
         return chat_id, self._anonymous_session_key_offset + session.session_id
 
+    def _clear_clue_mode_for_session(
+        self,
+        chat_id: int,
+        session: MusicSearchSession,
+    ) -> None:
+        """Clear only the explicit clue prompt that targets this session."""
+        scope_key = self.session_key(chat_id, session.owner_id)
+        peek_state = getattr(self._music_pending, "peek_state", None)
+        consume_state = getattr(self._music_pending, "consume_state", None)
+        if callable(peek_state) and callable(consume_state):
+            state = peek_state(scope_key)
+            if (
+                state is not None
+                and state.mode == "clue"
+                and state.metadata.get("target_session_id")
+                == session.session_id
+            ):
+                consume_state(
+                    scope_key,
+                    expected_session_id=state.session_id,
+                )
+            return
+
+        # Legacy mapping implementations have no target metadata. Restrict
+        # cleanup to their clue mode instead of deleting an unrelated prompt.
+        try:
+            mode = self._music_pending.get(scope_key)
+        except AttributeError:
+            return
+        if mode in {"clue", "music"}:
+            # Legacy "music" entries represented the background session itself;
+            # unlike search/lyrics prompts, they become stale with that session.
+            self._music_pending.pop(scope_key, None)
+
     def current_session(
         self,
         chat_id: int,
@@ -128,7 +162,7 @@ class MusicSessionManager:
                 session.phase = "expired"
                 session.attempt_token += 1
                 self._release_unowned_session_guard(session)
-                self._music_pending.pop(key, None)
+                self._clear_clue_mode_for_session(chat_id, session)
                 expired_key, expired_session = key, session
             else:
                 session.last_activity = now
@@ -142,6 +176,7 @@ class MusicSessionManager:
                 chat_id,
                 actor_id=expired_session.owner_id or 0,
                 preserve_active_session=True,
+                preserve_lyrics_page_markup=True,
             )
             self._logger.info(
                 "Музыкальная сессия истекла по бездействию. Чат: %s, поиск: %s.",
@@ -173,18 +208,18 @@ class MusicSessionManager:
         session: MusicSearchSession,
     ) -> bool:
         """Cancel only the exact session that still owns this user's slot."""
-        key = self.session_storage_key(chat_id, session)
         with self.lock:
             if not self.store.cancel_if_current(chat_id, session):
                 return False
             self._release_unowned_session_guard(session)
-            self._music_pending.pop(key, None)
+            self._clear_clue_mode_for_session(chat_id, session)
         self._music_task_queue.cancel_session(session)
         self._delete_session_messages(chat_id, session, full_ui=True)
         self._delete_music_screen(
             chat_id,
             actor_id=session.owner_id,
             preserve_active_session=True,
+            preserve_lyrics_page_markup=True,
         )
         return True
 
@@ -208,7 +243,10 @@ class MusicSessionManager:
                     saved_session.phase = "expired"
                     saved_session.attempt_token += 1
                     self._release_unowned_session_guard(saved_session)
-                    self._music_pending.pop(saved_key, None)
+                    self._clear_clue_mode_for_session(
+                        saved_key[0],
+                        saved_session,
+                    )
                     expired_sessions.append((saved_key, saved_session))
 
             session, previous = self.store.create(
@@ -223,10 +261,9 @@ class MusicSessionManager:
                 ),
                 actor_id=actor_id,
             )
-            key = self.session_storage_key(chat_id, session)
             if previous is not None:
                 self._release_unowned_session_guard(previous)
-                self._music_pending.pop(key, None)
+                self._clear_clue_mode_for_session(chat_id, previous)
 
         if previous is not None:
             self._music_task_queue.cancel_session(previous)
@@ -240,6 +277,7 @@ class MusicSessionManager:
                 expired_key[0],
                 actor_id=expired_session.owner_id or 0,
                 preserve_active_session=True,
+                preserve_lyrics_page_markup=True,
             )
         self._prune_ui_state(now)
         return session

@@ -47,7 +47,7 @@ class FakeHistory:
         return True
 
 
-def make_pending(count=12):
+def make_pending(count=30):
     result = []
     for index in range(count):
         result.append(
@@ -160,13 +160,16 @@ def test_group_compaction_uses_shared_scope_and_atomic_memories(monkeypatch):
     assert saved["scope_type"] == "chat"
     assert saved["scope_id"] == -100123
     assert saved["chat_id"] == -100123
-    assert saved["through_message_id"] == 12
+    assert saved["through_message_id"] == 30
     assert saved["memories"][0]["key"] == "shared_project"
     prompt = captured["messages"][1]["content"]
     assert "GROUP conversation" in prompt
     assert "NEVER store personal facts" in prompt
     assert "Ранее группа согласовала архитектуру." in prompt
-    assert "Merge the new archive with prior context" in prompt
+    assert "Merge with prior context" in prompt
+    assert "explicit user preferences" in prompt
+    assert "Ignore greetings, routine small talk, jokes" in prompt
+    assert "No durable context." in prompt
     assert captured["usage_type"] == "history_compaction"
 
 
@@ -212,7 +215,7 @@ def test_private_compaction_uses_owner_scope(monkeypatch):
 
 
 def test_compaction_waits_until_archive_threshold():
-    history = FakeHistory(pending=make_pending(11))
+    history = FakeHistory(pending=make_pending(29))
     compactor = HistoryCompactor(object(), history)
     compactor.client = object()
 
@@ -229,7 +232,7 @@ def test_compaction_failure_preserves_archive_and_does_not_commit(monkeypatch):
     monkeypatch.setattr("services.history_compactor.chat_completion", fail)
 
     assert HistoryCompactor(object(), history).compact_if_needed(123, 123) is False
-    assert len(history.pending) == 12
+    assert len(history.pending) == 30
     assert history.completed == []
 
 
@@ -265,7 +268,7 @@ def test_oversized_first_archive_message_does_not_block_compaction(monkeypatch):
     monkeypatch.setattr("services.history_compactor.chat_completion", completion)
 
     assert HistoryCompactor(object(), history).compact_if_needed(123, 123) is True
-    assert history.completed[0]["through_message_id"] == 12
+    assert history.completed[0]["through_message_id"] == 30
     transcript = captured["messages"][1]["content"]
     assert "…[message truncated]" in transcript
     assert len(transcript) < HistoryCompactor.MAX_TRANSCRIPT_CHARS + 10000

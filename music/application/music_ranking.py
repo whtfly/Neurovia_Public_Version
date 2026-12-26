@@ -7,17 +7,34 @@ import re
 from difflib import SequenceMatcher
 
 from music.domain.text_normalization import normalize_match_text, transliterate_words
+from music.domain.metadata_sanitizer import clean_artist_name, sanitize_track_metadata, split_collaborator_artists
 from music.domain.identity_matching import evaluate_candidate_identity  # noqa: F401 - legacy ranking facade compatibility
 
 
 _VERSION_MARKERS = (
     ("karaoke", ("karaoke", "караоке")),
-    ("instrumental", ("instrumental", "инструментал", "минусовка", "минус версия")),
-    ("cover", ("cover version", "cover by", "acoustic cover", "covered by", "кавер")),
+    (
+        "instrumental",
+        ("instrumental", "инструментал", "минусовка", "минус версия", "минус"),
+    ),
+    (
+        "cover",
+        ("cover", "cover version", "cover by", "acoustic cover", "covered by", "кавер"),
+    ),
     ("parody", ("parody version", "пародийная версия", "пародия версия")),
-    ("remix", ("remix", "ремикс", "rework", "bootleg")),
-    ("nightcore", ("nightcore",)),
-    ("slowed_reverb", ("slowed reverb", "slowed + reverb", "slowed and reverb")),
+    ("remix", ("remix", "ремикс", "rework", "bootleg", "tiktok remix", "tiktok version", "phonk", "hardstyle")),
+    ("nightcore", ("nightcore", "найткор")),
+    (
+        "slowed_reverb",
+        (
+            "slowed reverb",
+            "slowed + reverb",
+            "slowed and reverb",
+            "слоуед реверб",
+            "слоуед + реверб",
+            "словед реверб",
+        ),
+    ),
     ("bass_boosted", ("bass boosted", "bass boost", "бас буст", "усиленный бас")),
     ("reverb", ("reverb", "реверб")),
     ("8d", ("8d",)),
@@ -26,6 +43,8 @@ _VERSION_MARKERS = (
         (
             "slowed",
             "slow version",
+            "слоуед",
+            "словед",
             "замедленная",
             "замедленный",
             "замедленное",
@@ -39,6 +58,8 @@ _VERSION_MARKERS = (
             "speed up",
             "sped up",
             "speedup",
+            "спид ап",
+            "спидап",
             "ускоренная",
             "ускоренный",
             "ускоренное",
@@ -47,7 +68,19 @@ _VERSION_MARKERS = (
             "ускоренной",
         ),
     ),
-    ("live", ("live version", "live performance", "live at", "live from")),
+    (
+        "live",
+        (
+            "live",
+            "live version",
+            "live performance",
+            "live at",
+            "live from",
+            "лайв",
+            "живой звук",
+            "концертная версия",
+        ),
+    ),
     ("acoustic", ("acoustic version", "акустическая версия")),
     ("mashup", ("mashup", "мэшап")),
 )
@@ -112,7 +145,7 @@ def _similarity(expected: object, actual: object) -> float:
 def classify_music_version(title: object) -> str:
     """Return a descriptive version label, or 'original_or_unspecified'."""
     raw_title = str(title or "")
-    normalized = _normalize(raw_title)
+    normalized = _normalize(re.sub(r"[_-]+", " ", raw_title))
     if re.search(
         r"[\(\[]\s*минус\s*[\)\]]",
         raw_title,
@@ -121,7 +154,7 @@ def classify_music_version(title: object) -> str:
         return "instrumental"
     if normalized.endswith(" минус") and not normalized.endswith(" на минус"):
         return "instrumental"
-    if normalized == "slowed":
+    if normalized in {"slowed", "long live"}:
         return "original_or_unspecified"
     if normalized.endswith(" parody") and normalized != "parody":
         return "parody"
@@ -177,16 +210,38 @@ def assess_music_candidate(
     artist_only = bool(expected_artist and not expected.get("title"))
     expected_title = str(expected.get("title") or ("" if artist_only else query) or "")
 
-    actual_title = str(track.get("title") or "")
-    actual_artist = str(track.get("artist") or "")
-    channel = str(track.get("channel") or actual_artist)
-    channel_artist = re.sub(
-        r"(?:[\s_-]+)?(?:official|topic|vevo|records|recordings)$",
+    raw_actual_title = str(
+        track.get("provider_title") or track.get("display_title") or track.get("title") or ""
+    )
+    metadata = sanitize_track_metadata(
+        raw_actual_title,
+        track.get("canonical_artist") or track.get("artist"),
+    )
+    actual_title = str(track.get("canonical_title") or metadata.canonical_title)
+    actual_artist = clean_artist_name(
+        track.get("canonical_artist") or track.get("artist")
+    ) or ""
+    channel = str(track.get("channel") or track.get("uploader") or actual_artist)
+    uploader_artist = next(
+        (
+            cleaned
+            for value in (
+                track.get("uploader"),
+                track.get("creator"),
+                track.get("channel"),
+            )
+            if (cleaned := clean_artist_name(value))
+        ),
         "",
-        _normalize(channel),
-    ).strip()
+    )
+    channel_artist = _normalize(clean_artist_name(channel) or "")
 
     title_query = expected_title
+    requested_version = _requested_version(query or expected_title)
+    if requested_version:
+        title_query = sanitize_track_metadata(
+            title_query, preserve_parsed_artist=False
+        ).canonical_title
     if not expected.get("title") and not expected_artist and actual_artist:
         artist_tokens = _tokens(actual_artist)
         remaining_query_tokens = [
@@ -203,8 +258,22 @@ def assess_music_candidate(
         # Comparing their concatenation duplicates tokens and penalizes valid
         # channels such as "Artist - Topic".
         artist_evidence = [actual_artist] if actual_artist else []
-        if not track.get("is_flat") and channel_artist:
-            artist_evidence.append(channel_artist)
+        expected_artist_normalized = _normalize(expected_artist)
+        if not track.get("is_flat"):
+            if uploader_artist:
+                artist_evidence.append(uploader_artist)
+            if channel_artist:
+                artist_evidence.append(channel_artist)
+        else:
+            # A flat uploader is not general artist evidence, but an exact
+            # cleaned match is strong enough to preserve an artist-only result.
+            if (
+                uploader_artist
+                and _normalize(uploader_artist) == expected_artist_normalized
+            ):
+                artist_evidence.append(uploader_artist)
+            if channel_artist and channel_artist == expected_artist_normalized:
+                artist_evidence.append(channel_artist)
         artist_evidence = [
             value
             for value in artist_evidence
@@ -215,6 +284,16 @@ def assess_music_candidate(
             if artist_evidence
             else 0.4
         )
+        expected_collaborators = {
+            normalize_match_text(value)
+            for value in split_collaborator_artists(expected_artist)
+        }
+        actual_collaborators = {
+            normalize_match_text(value)
+            for value in split_collaborator_artists(actual_artist)
+        }
+        if expected_collaborators & actual_collaborators:
+            artist_score = max(artist_score, 0.86)
     else:
         artist_score = 0.5
 
@@ -230,8 +309,13 @@ def assess_music_candidate(
         overlap >= minimum_overlap or title_score >= 0.72
     )
 
-    version = classify_music_version(actual_title)
-    requested_version = _requested_version(query or expected_title)
+    version = (
+        str(track.get("version_type"))
+        if track.get("version_type") not in (None, "", "original_or_unspecified")
+        else metadata.version_type
+        if metadata.version_type != "original_or_unspecified"
+        else classify_music_version(raw_actual_title)
+    )
     version_penalties = {
         "karaoke": 0.42,
         "instrumental": 0.38,
@@ -337,11 +421,24 @@ def assess_music_candidate(
             + popularity_score * 0.04
             - version_penalty * 0.10
             + duration_adjustment
+            + (0.08 if requested_version == version else 0.0)
         )
-        artist_confident = (
-            artist_score >= 0.68 if expected_artist else title_score >= 0.92
+        artist_confident = artist_score >= 0.68 if expected_artist else True
+        version_matches_request = (
+            version == "original_or_unspecified" or requested_version == version
         )
-        if title_score >= 0.84 and artist_confident and version_penalty < 0.20:
+        raw_lyric_fragment = bool(
+            not expected_artist
+            and not expected.get("title")
+            and not actual_artist
+            and len(_tokens(query)) >= 4
+        )
+        if (
+            title_score >= 0.84
+            and artist_confident
+            and version_matches_request
+            and not raw_lyric_fragment
+        ):
             confidence = "high"
         elif title_score >= 0.62:
             confidence = "medium"
@@ -369,16 +466,65 @@ def assess_music_candidate(
     return assessed
 
 
+def _allows_extended_duration(query: str) -> bool:
+    """Retained for internal/test compatibility; live ranking caps all tracks at 900s."""
+    return bool(
+        re.search(
+            r"(?<!\w)(?:mix|set|playlist|compilation|микс|сет|сборник)(?!\w)",
+            str(query or "").casefold(),
+        )
+    )
+
+
+def _candidate_duration_seconds(candidate: dict) -> float | None:
+    """Read a finite positive duration supplied by an audio provider."""
+    value = candidate.get("duration")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str) and ":" in value:
+        parts = value.strip().split(":")
+        if len(parts) not in {2, 3} or not all(part.isdigit() for part in parts):
+            return None
+        try:
+            numbers = [int(part) for part in parts]
+            duration = (
+                numbers[0] * 60 + numbers[1]
+                if len(numbers) == 2
+                else numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        try:
+            duration = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return duration if math.isfinite(duration) and duration > 0 else None
+
+
 def rank_music_results(
     results: list[dict],
     query: str,
     *,
     expected: dict | None = None,
 ) -> list[dict]:
-    """Score candidates without discarding low-popularity or low-confidence results."""
-    ranked = [assess_music_candidate(item, expected, query=query) for item in results]
+    """Enforce the strict 900s duration limit and rank credible song recordings first."""
+    eligible = [
+        item
+        for item in results
+        if isinstance(item, dict)
+        and (
+            (_candidate_duration_seconds(item) is None)
+            or _candidate_duration_seconds(item) <= 900
+        )
+    ]
+    ranked = [assess_music_candidate(item, expected, query=query) for item in eligible]
     return sorted(
         ranked,
-        key=lambda item: (item.get("ranking_score", 0.0),),
+        key=lambda item: (
+            bool(str(item.get("canonical_artist") or item.get("artist") or "").strip()),
+            90 <= (_candidate_duration_seconds(item) or 0) <= 360,
+            item.get("ranking_score", 0.0),
+        ),
         reverse=True,
     )

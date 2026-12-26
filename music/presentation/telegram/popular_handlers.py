@@ -231,6 +231,11 @@ def register_popular_handlers(
                 chat_id=chat_id,
             )
         if not decision.allowed:
+            if admission_context is not None:
+                if admission_context.transferred_to_background:
+                    admission_context.release_background(request_guard)
+                else:
+                    admission_context.release(request_guard)
             logger.warning(
                 "Поиск Top-10 отклонён RequestGuard. Чат: %s, пользователь: %s, причина: %s.",
                 chat_id,
@@ -824,7 +829,7 @@ def register_popular_handlers(
             )
         )
     )
-    def receive_artist_name(message):
+    def receive_artist_name(message, admission_context=None):
         """Validate and queue the artist lookup requested by the user."""
         chat_id = message.chat.id
         actor_id = getattr(getattr(message, "from_user", None), "id", None)
@@ -832,8 +837,11 @@ def register_popular_handlers(
             return
         scope_key = _scope_key(chat_id, actor_id)
         query = " ".join(message.text.split())
-        if not query:
-            bot.reply_to(message, "Напиши имя исполнителя текстом.")
+        if not query or not any(character.isalnum() for character in query):
+            bot.reply_to(
+                message,
+                "Напиши название трека или имя исполнителя буквами (или нажми «Назад»)",
+            )
             return
         if len(query) > 500:
             bot.reply_to(
@@ -844,7 +852,10 @@ def register_popular_handlers(
 
         user_logger.info(log_incoming(message, "имя исполнителя для поиска Top-10"))
         guard_id, allowed, guard_decision, admission_context = acquire_artist_request(
-            chat_id, actor_id, len(query)
+            chat_id,
+            actor_id,
+            len(query),
+            admission_context=admission_context,
         )
         if not allowed:
             return
@@ -862,46 +873,23 @@ def register_popular_handlers(
             release_artist_request(guard_id, guard_decision, admission_context)
             return
 
-        loading_text = f"Ищу популярные треки «{query}»..."
+        loading_text = f"Ищу популярные треки «{query}»…"
         try:
-            sent = None
             if isinstance(prompt_message_id, int):
                 try:
-                    bot.edit_message_text(
-                        loading_text,
-                        chat_id=chat_id,
-                        message_id=prompt_message_id,
-                    )
-                except Exception as exc:
-                    if not is_definitive_message_edit_rejection(exc):
+                    bot.delete_message(chat_id, prompt_message_id)
+                except Exception as delete_exc:
+                    if "message to delete not found" not in str(delete_exc).casefold():
                         logger.warning(
-                            "[MUSIC][ARTIST_POPULAR][LOADING_EDIT_UNCERTAIN] chat=%s message_id=%s",
+                            "[MUSIC][ARTIST_POPULAR][PROMPT_DELETE_FAILED] "
+                            "chat=%s message_id=%s",
                             chat_id,
                             prompt_message_id,
                             exc_info=True,
                         )
-                        # The remote edit may have succeeded despite a timeout.
-                        # Keep the original message; never delete on uncertainty.
-                    else:
-                        sent = bot.send_message(chat_id, loading_text)
-                        try:
-                            bot.delete_message(chat_id, prompt_message_id)
-                        except Exception as delete_exc:
-                            if (
-                                "message to delete not found"
-                                not in str(delete_exc).casefold()
-                            ):
-                                logger.warning(
-                                    "[MUSIC][ARTIST_POPULAR][PROMPT_DELETE_FAILED] "
-                                    "chat=%s message_id=%s",
-                                    chat_id,
-                                    prompt_message_id,
-                                    exc_info=True,
-                                )
-                if sent is None:
-                    sent = type("SentMessage", (), {"message_id": prompt_message_id})()
-            else:
-                sent = bot.send_message(chat_id, loading_text)
+            # Always publish progress below the user's message. The old
+            # question sits above it and must never be edited into a status.
+            sent = bot.send_message(chat_id, loading_text)
         except Exception:
             restore_prompt = state_store.rollback_prompt_claim(
                 scope_key,
@@ -910,11 +898,11 @@ def register_popular_handlers(
             )
             if restore_prompt and music_pending is not None:
                 music_pending.set(scope_key, "popular")
-            if restore_prompt and not isinstance(prompt_message_id, int):
+            if restore_prompt:
                 try:
                     restored_prompt = bot.send_message(
                         chat_id,
-                        "<b>Чей топ треков показать?</b>\n"
+                        "<b>Чей топ треков показать?</b>\\n"
                         "Напиши имя исполнителя или название группы — покажу 10 популярных песен.",
                         parse_mode="HTML",
                     )
@@ -1171,11 +1159,51 @@ def register_popular_handlers(
             chat_id,
             query,
             actor_id=actor_id,
-            direct_track={
-                "artist": track.artist,
-                "title": track.title,
-            },
         )
+
+    def route_media_input(message, user_text, mode_state, admission_context=None):
+        """Route recognized voice/photo text to the captured Top-10 prompt."""
+        actor_id = getattr(getattr(message, "from_user", None), "id", None)
+        chat = getattr(message, "chat", None)
+        if (
+            chat is None
+            or not _valid_actor_id(actor_id)
+            or mode_state is None
+            or mode_state.mode != "popular"
+            or not user_text.strip()
+            or len(user_text.strip()) > 500
+        ):
+            return False
+
+        scope_key = _scope_key(chat.id, actor_id)
+        current_mode = music_pending.peek_state(scope_key) if music_pending is not None else None
+        if (
+            current_mode is None
+            or current_mode.session_id != mode_state.session_id
+            or current_mode.mode != "popular"
+        ):
+            return False
+        claimed_mode = music_pending.consume_state(
+            scope_key,
+            expected_session_id=mode_state.session_id,
+        )
+        if claimed_mode is None:
+            return False
+
+        import copy
+
+        routed_message = copy.copy(message)
+        routed_message.text = user_text.strip()
+        receive_artist_name(
+            routed_message,
+            admission_context=admission_context,
+        )
+        return True, bool(
+            admission_context is not None
+            and admission_context.transferred_to_background
+        )
+
+    shutdown_workers.route_media_input = route_media_input
 
     logger.info("Обработчик популярных треков исполнителя зарегистрирован.")
     return shutdown_workers

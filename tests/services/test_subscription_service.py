@@ -162,6 +162,7 @@ def test_global_subscription_check_capacity_is_bounded():
     import time
 
     entered = Event()
+    both_entered = Event()
     release = Event()
     calls = []
     active = 0
@@ -175,6 +176,8 @@ def test_global_subscription_check_capacity_is_bounded():
             max_active = max(max_active, active)
             calls.append((chat_id, user_id))
             entered.set()
+            if active >= 2:
+                both_entered.set()
         assert release.wait(timeout=2)
         with active_lock:
             active -= 1
@@ -198,6 +201,10 @@ def test_global_subscription_check_capacity_is_bounded():
                 break
             time.sleep(0.01)
         assert sum(future.done() for future in futures) >= 4
+        # Wait for both admitted workers before releasing either one; otherwise
+        # the executor may start the second worker only after the first exits,
+        # making the concurrency assertion scheduler-dependent.
+        assert both_entered.wait(timeout=1)
         release.set()
         results = [future.result(timeout=2) for future in futures]
 

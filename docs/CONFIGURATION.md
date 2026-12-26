@@ -1,7 +1,6 @@
 # Конфигурация Neurovia
 
-> Источники истины: `config.py`, `core/timezone_config.py`,
-> `core/bot_status.py` and `control_manager.py` и безопасный шаблон `.env.example`.
+> Источники истины: `config.py`, `core/timezone_config.py`, `control_manager.py` и безопасный шаблон `.env.example`.
 > Если таблица и код разойдутся, приоритет у текущей реализации.
 
 ## 1. Создание локальной конфигурации
@@ -17,7 +16,7 @@ Copy-Item .env.example .env
 | `TELEGRAM_TOKEN` | Токен основного Telegram-бота от BotFather |
 | `GROQ_API_KEY` | Ключ Groq API |
 
-Без них основной бот не сможет запуститься. Не публикуй `.env`, токены и ключи, не добавляй их в issue, логи или тестовые fixtures.
+Без них основной бот не сможет запуститься. GEMINI_API_KEY необязателен: без него Gemini cascade пропускается, а разрешение музыкальных подсказок выполняется доступным Groq cascade. Не публикуй `.env`, токены и ключи, не добавляй их в issue, логи или тестовые fixtures.
 
 ## 2. Переменные окружения
 
@@ -30,21 +29,28 @@ Copy-Item .env.example .env
 | `TELEGRAM_TOKEN` | Обязательно | Токен основного Telegram-бота |
 | `GROQ_API_KEY` | Обязательно | Ключ Groq API |
 | `GENIUS_TOKEN` | Необязательно | Токен Genius для поиска текстов песен |
+| `GEMINI_API_KEY` | Необязательно | Ключ Gemini для AI-нормализации музыкальных подсказок; при отсутствии ключа используется Groq fallback |
 | `BOT_TIMEZONE` | `Europe/Moscow` | Часовой пояс IANA для времени и отчётов |
 | `BOT_TIMEZONE_LABEL` | Пусто | Короткая подпись часового пояса в сообщениях |
 | `TELEGRAM_NUM_THREADS` | `8` | Число потоков pyTelegramBotAPI |
 
-### Отображаемое имя основного Telegram-бота
+### Gemini и Groq
 
-| Переменная | По умолчанию | Назначение |
-|---|---|---|
-| `BOT_STATUS_SYNC_ENABLED` | `false` | Включает best-effort обновление имени через `getMyName`/`setMyName` |
-| `BOT_BASE_NAME` | `Neurovia AI` | Неизменяемая базовая часть отображаемого имени |
-| `BOT_STATUS_NAME_ONLINE` | `🟢` | Суффикс штатной работы |
-| `BOT_STATUS_NAME_MAINTENANCE` | `🛠` | Суффикс режима технических работ |
-| `BOT_STATUS_NAME_OFFLINE` | `🔴` | Суффикс остановленного бота |
+| Параметр | Значение |
+|---|---|
+| GEMINI_API_KEY | Необязательный ключ Google AI Studio. Без него Gemini пропускается и используется Groq fallback. |
+| GEMINI_FAST_MODELS | Приоритетная последовательность в config.py, не переменная окружения. |
 
-Итоговое имя формируется как `BOT_BASE_NAME + пробел + суффикс`; длина каждого варианта проверяется при загрузке конфигурации и не должна превышать 64 символа. Синхронизация выключена по умолчанию, поскольку Telegram ограничивает частоту изменения имени. Сетевые ошибки и `429` не блокируют запуск/остановку; время ожидания после `retry_after` учитывается в памяти процесса.
+LyricsService._discover_gemini_models() при наличии GEMINI_API_KEY один раз на процесс (с блокировкой и кэшем по ключу) запрашивает GET https://generativelanguage.googleapis.com/v1beta/models с таймаутом 4 секунды. Из ответа берутся только реальные API ID моделей, у которых supportedGenerationMethods содержит generateContent.
+
+Порядок выбора:
+1. Модели, чьи API ID содержат gemini-3.5-flash-lite.
+2. gemini-3.1-flash-lite.
+3. gemma-4-31b-it.
+4. gemma-4-26b-it.
+5. Остальные доступные flash-lite, затем flash, затем gemma.
+
+Имена в GEMINI_FAST_MODELS задают приоритет, но не гарантируют наличие модели в конкретном API-аккаунте. Если ключ отсутствует, discovery завершился ошибкой или доступных моделей нет, Gemini пропускается. При ошибке/исчерпании каскада выполняется graceful fallback на существующий Groq cascade. Таймаут вызова Gemini — 4 секунды; отдельный обязательный Gemini-сервис не создаётся.
 
 ### Groq и ограничения квот
 
@@ -57,6 +63,7 @@ Copy-Item .env.example .env
 | `GROQ_CHAT_RPD` | `1000` | Текстовая модель: запросы в день |
 | `GROQ_CHAT_TPM` | `8000` | Текстовая модель: токены в минуту |
 | `GROQ_CHAT_TPD` | `200000` | Текстовая модель: токены в день |
+| `GROQ_LYRICS_RESOLVER_MODEL` | `openai/gpt-oss-120b` | Модель для определения песни по фрагменту; при ошибке используется классификатор |
 | `GROQ_CLASSIFIER_RPM` | `30` | Классификатор: запросы в минуту |
 | `GROQ_CLASSIFIER_RPD` | `1000` | Классификатор: запросы в день |
 | `GROQ_CLASSIFIER_TPM` | `8000` | Классификатор: токены в минуту |
@@ -74,7 +81,7 @@ Copy-Item .env.example .env
 
 Все целочисленные лимиты Groq должны быть положительными. `GROQ_MIN_COMPLETION_TOKENS` не может быть больше `MAX_AI_RESPONSE_TOKENS`. `GROQ_QUOTA_SAFETY_MARGIN` читается как число с плавающей точкой; перед изменением проверь фактические лимиты и поведение квот. Квоты резервируются в SQLite и переживают перезапуск.
 
-Имена моделей Groq задаются в коде, а не через env: изменение модели требует изменения и проверки исходников.
+Основные имена моделей Groq задаются в коде. Модель определения песни можно переопределить через GROQ_LYRICS_RESOLVER_MODEL; по умолчанию это GROQ_CHAT_MODEL, а GROQ_CLASSIFIER_MODEL используется как fallback.
 
 ### RequestGuard
 

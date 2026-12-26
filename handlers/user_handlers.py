@@ -1,22 +1,18 @@
 """Telegram-обработчики пользовательских команд, меню и событий аккаунта."""
 
 import logging
-import random
 import re
 
 from collections.abc import Callable
 from telebot import types
 
 import config
-from core.request_context import get_current_admission_context
-from handlers.common import log_incoming, process_ai_message
+from handlers.common import log_incoming
 from handlers.keyboards import (
     HELP_BUTTON,
-    JOKE_BUTTON,
     RESET_HISTORY_BUTTON,
     build_main_keyboard,
 )
-from prompts.content import JOKE_TOPICS
 from services.mode_manager import ModeManager
 
 
@@ -67,11 +63,8 @@ def register_user_handlers(
     ai_service,
     user_repository,
     music_pending: ModeManager,
-    music_service=None,
     cancel_music_search: Callable[..., None] | None = None,
     cancel_popular_search: Callable[..., None] | None = None,
-    on_music_search=None,
-    request_guard=None,
 ) -> Callable[..., None]:
     """Регистрирует пользовательские команды и возвращает обработчик /start."""
 
@@ -146,14 +139,13 @@ def register_user_handlers(
         elif status == "recent":
             welcome_text = (
                 "Neurovia уже готов к работе.\n"
-                "Продолжайте диалог или выберите нужную функцию в меню. "
-                "Чем могу помочь?"
+                "Продолжайте диалог или выберите нужную функцию в меню. Чем могу помочь?"
             )
         else:
             welcome_text = (
-                "С возвращением. Neurovia готов к работе. "
-                f"Вы уже обращались ко мне {updated.get('start_count', 1)} раз. "
-                "Чем могу помочь?"
+                "С возвращением! Neurovia готов продолжить диалог. "
+                "Это твой "
+                f"{updated.get('start_count', 1)}-й визит."
             )
 
         if user_override is None:
@@ -191,88 +183,22 @@ def register_user_handlers(
         )
 
         help_text = (
-            "<b>NEUROVIA — ВОЗМОЖНОСТИ</b>\n\n"
-            "<b>Общение и работа</b>\n"
-            "Вопросы, обучение, решение задач, программирование, "
-            "работа с текстами и идеями.\n\n"
-            "<b>Музыка</b>\n"
-            "• Поиск и загрузка аудио.\n"
-            "• Поиск текста песни и продолжение по фрагменту.\n"
-            "• Популярные композиции исполнителей.\n\n"
-            "<b>Медиа</b>\n"
-            "• Голосовые сообщения: распознавание музыки или речи.\n"
-            "• Фотографии: анализ изображения и распознавание текста.\n"
-            "• Стикеры: описание содержания, эмоций и действий.\n\n"
-            "<b>Команды</b>\n"
-            "<code>/start</code> — главное меню\n"
-            "<code>/help</code> — эта справка\n"
-            "<code>/music</code> — музыкальное меню\n"
-            "<code>/reset</code> — очистить историю диалога\n"
-            "<code>/cancel</code> — отменить музыкальную операцию\n\n"
-            "Выберите функцию в меню или отправьте сообщение."
+            "NEUROVIA — ВОЗМОЖНОСТИ\n\n"
+            "Поиск музыки: кнопка «Поиск музыки» — для названия или "
+            "строчки из песни. Можно прислать ссылку YouTube или SoundCloud.\n\n"
+            "Популярные песни артиста: кнопка «Топ треков» — выбери исполнителя, "
+            "и я покажу 10 его главных хитов.\n\n"
+            "Диалог: задавай вопросы, отправляй фото, голосовые и кружки. "
+            "Можно ответить на моё сообщение, чтобы добавить контекст.\n\n"
+            "Команды: /start — начать, /help — возможности, /music — меню музыки, "
+            "/reset — очистить историю, /cancel — отменить музыкальную операцию.\n\n"
+            "Выбери нужную кнопку меню или продолжай обычный диалог."
         )
         bot.reply_to(
             message,
             help_text,
             parse_mode="HTML",
             reply_markup=build_main_keyboard(message.chat.id),
-        )
-
-    # Кнопка генерации шутки.
-    @bot.message_handler(
-        func=lambda message: message.text in {JOKE_BUTTON, "Расскажи шутку"}
-    )
-    def joke_button(message):
-        chat_id = message.chat.id
-        actor_id = getattr(getattr(message, "from_user", None), "id", None)
-        _clear_input_mode(music_pending, chat_id, actor_id)
-        if _valid_actor_id(actor_id) and cancel_music_search is not None:
-            cancel_music_search(
-                chat_id,
-                actor_id=actor_id,
-                clear_awaiting_clue=True,
-            )
-        if _valid_actor_id(actor_id) and cancel_popular_search is not None:
-            cancel_popular_search(chat_id=chat_id, actor_id=actor_id)
-        topic = random.choice(JOKE_TOPICS)
-
-        try:
-            recent_jokes = [
-                item["content"][:200]
-                for item in ai_service.history.get(chat_id)
-                if item.get("role") == "assistant"
-                and isinstance(item.get("content"), str)
-            ][-3:]
-
-        except Exception:
-            logger.exception(
-                "Не удалось получить предыдущие шутки чата %s.",
-                chat_id,
-            )
-            recent_jokes = []
-
-        prompt = f"Расскажи шутку на тему: {topic}."
-
-        if recent_jokes:
-            prompt += " Не повторяй недавние шутки:\n" + "\n".join(recent_jokes)
-
-        process_ai_message(
-            bot,
-            ai_service,
-            chat_id,
-            prompt,
-            on_music_search=on_music_search,
-            force_role="comedian",
-            request_guard=request_guard,
-            actor_id=getattr(message.from_user, "id", None),
-            actor_name=(
-                getattr(message.from_user, "first_name", None)
-                or getattr(message.from_user, "username", None)
-            ),
-            on_admitted=lambda: user_logger.info(
-                log_incoming(message, "нажатие кнопки «Расскажи шутку»")
-            ),
-            admission_context=get_current_admission_context(),
         )
 
     # Сброс памяти.

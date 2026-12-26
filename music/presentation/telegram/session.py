@@ -4,7 +4,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from music.domain.session_fsm import MusicSessionPhase
+from music.domain.session_fsm import (
+    MusicSessionPhase,
+    PassiveResultsPhase,
+    PassiveSessionState,
+)
 
 
 @dataclass
@@ -37,11 +41,31 @@ class MusicSearchSession:
     guard_owner: str | None = None
     owner_id: int | None = None
     mode: str = "search"
-    lyrics_mode: str = "lyrics"
+    lyric_query: bool = False
+    allow_long_duration: bool = False
     rejected_track_ids: set[str] = field(default_factory=set)
     rejected_tracks: set[tuple[str, str]] = field(default_factory=set)
     awaiting_clue_expires_at: float | None = None
     upload_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @property
+    def passive_state(self) -> PassiveSessionState | None:
+        """Expose completed audio results as passive, non-routing session state."""
+        if self.phase in {
+            MusicSessionPhase.AUDIO_CANDIDATES,
+            MusicSessionPhase.COMPLETED,
+        }:
+            return PassiveSessionState.PASSIVE_RESULTS
+        return None
+
+    @property
+    def passive_results_phase(self) -> PassiveResultsPhase | None:
+        """Return the passive result phase without changing the session lifecycle."""
+        if self.phase == MusicSessionPhase.AUDIO_CANDIDATES:
+            return PassiveResultsPhase.AUDIO_CANDIDATES
+        if self.phase == MusicSessionPhase.COMPLETED:
+            return PassiveResultsPhase.COMPLETED
+        return None
 
     def __setattr__(self, name: str, value) -> None:
         """Keep legacy string assignments compatible while storing typed phases."""

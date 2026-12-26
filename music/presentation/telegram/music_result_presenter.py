@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -11,6 +12,61 @@ from types import SimpleNamespace
 from music.presentation.telegram.session import MusicSearchSession
 from music.presentation.telegram.telegram_errors import is_message_to_delete_not_found
 
+
+def _track_exceeds_duration_limit(track: dict) -> bool:
+    """Return whether a known track duration exceeds the 15-minute limit."""
+    value = track.get("duration")
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value) and value > 900
+    if not isinstance(value, str) or not value.strip():
+        return False
+    value = value.strip()
+    if ":" in value:
+        parts = value.split(":")
+        if len(parts) not in (2, 3) or not all(part.isdigit() for part in parts):
+            return False
+        numbers = [int(part) for part in parts]
+        if len(numbers) == 2:
+            minutes, seconds = numbers
+            return seconds < 60 and minutes * 60 + seconds > 900
+        hours, minutes, seconds = numbers
+        return (
+            minutes < 60
+            and seconds < 60
+            and hours * 3600 + minutes * 60 + seconds > 900
+        )
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(numeric) and numeric > 900
+
+
+
+def _presentation_confidence_tier(track: dict) -> int:
+    """Sort key for presenting ✓ (2) -> ~ (1) -> ? (0) options first."""
+    identity_status = str(track.get("identity_status") or "").casefold()
+    confidence = track.get("match_confidence")
+    if track.get("_catalog_confirmed") is True or identity_status == "confirmed":
+        return 2
+    if identity_status not in {"uncertain", "alternative"}:
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+            if confidence >= 0.80:
+                return 2
+            if confidence >= 0.55:
+                return 1
+        elif str(confidence or "").casefold() == "high":
+            return 2
+    if str(confidence or "").casefold() == "medium":
+        return 1
+    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+        if confidence >= 0.55:
+            return 1
+    if identity_status == "uncertain" and track.get("title_match") is True:
+        return 1
+    return 0
 
 class MusicResultPresenter:
     """Publish session messages and audio candidate keyboards safely."""
@@ -48,6 +104,7 @@ class MusicResultPresenter:
         parse_mode: str | None = None,
         track_results: bool = False,
         track_status: bool = False,
+        track_message: bool = True,
     ):
         """Publish a session message only while that session still owns the UI."""
         with session.ui_lock:
@@ -131,32 +188,34 @@ class MusicResultPresenter:
 
                 # If editing is unavailable, replace the old status instead of
                 # leaving multiple progress messages in the chat.
-                try:
-                    self._bot.delete_message(chat_id, previous_status_id)
-                except Exception as exc:
-                    if is_message_to_delete_not_found(exc):
-                        self._logger.debug(
-                            "[MUSIC][UI][STATUS_ALREADY_GONE] chat=%s search=%s "
-                            "message_id=%s",
-                            chat_id,
-                            session.session_id,
-                            previous_status_id,
-                        )
-                    else:
-                        self._logger.warning(
-                            "[MUSIC][UI][STATUS_REPLACE_DELETE_FAILED] "
-                            "chat=%s search=%s message_id=%s",
-                            chat_id,
-                            session.session_id,
-                            previous_status_id,
-                            exc_info=True,
-                        )
-                        if track_results:
-                            session.results_message_id = previous_status_id
-                            session.status_message_id = None
-                        elif track_status:
-                            session.status_message_id = previous_status_id
-                        raise
+                delete_message = getattr(self._bot, "delete_message", None)
+                if callable(delete_message):
+                    try:
+                        delete_message(chat_id, previous_status_id)
+                    except Exception as exc:
+                        if is_message_to_delete_not_found(exc):
+                            self._logger.debug(
+                                "[MUSIC][UI][STATUS_ALREADY_GONE] chat=%s search=%s "
+                                "message_id=%s",
+                                chat_id,
+                                session.session_id,
+                                previous_status_id,
+                            )
+                        else:
+                            self._logger.warning(
+                                "[MUSIC][UI][STATUS_REPLACE_DELETE_FAILED] "
+                                "chat=%s search=%s message_id=%s",
+                                chat_id,
+                                session.session_id,
+                                previous_status_id,
+                                exc_info=True,
+                            )
+                            if track_results:
+                                session.results_message_id = previous_status_id
+                                session.status_message_id = None
+                            elif track_status:
+                                session.status_message_id = previous_status_id
+                            raise
                 session.ui_message_ids.discard(previous_status_id)
                 session.status_message_id = None
                 if track_results:
@@ -170,7 +229,8 @@ class MusicResultPresenter:
             )
             message_id = getattr(sent_message, "message_id", None)
             if isinstance(message_id, int):
-                session.ui_message_ids.add(message_id)
+                if track_message:
+                    session.ui_message_ids.add(message_id)
                 if track_results:
                     session.results_message_id = message_id
                 if track_status:
@@ -197,27 +257,29 @@ class MusicResultPresenter:
                 and isinstance(session.status_message_id, int)
                 and previous_result_id != session.status_message_id
             ):
-                try:
-                    self._bot.delete_message(chat_id, previous_result_id)
-                except Exception as exc:
-                    if is_message_to_delete_not_found(exc):
-                        self._logger.debug(
-                            "[MUSIC][UI][PREVIOUS_RESULTS_ALREADY_GONE] "
-                            "chat=%s search=%s message_id=%s",
-                            chat_id,
-                            session.session_id,
-                            previous_result_id,
-                        )
-                    else:
-                        self._logger.warning(
-                            "[MUSIC][UI][PREVIOUS_RESULTS_DELETE_FAILED] "
-                            "chat=%s search=%s message_id=%s",
-                            chat_id,
-                            session.session_id,
-                            previous_result_id,
-                            exc_info=True,
-                        )
-                        raise
+                delete_message = getattr(self._bot, "delete_message", None)
+                if callable(delete_message):
+                    try:
+                        delete_message(chat_id, previous_result_id)
+                    except Exception as exc:
+                        if is_message_to_delete_not_found(exc):
+                            self._logger.debug(
+                                "[MUSIC][UI][PREVIOUS_RESULTS_ALREADY_GONE] "
+                                "chat=%s search=%s message_id=%s",
+                                chat_id,
+                                session.session_id,
+                                previous_result_id,
+                            )
+                        else:
+                            self._logger.warning(
+                                "[MUSIC][UI][PREVIOUS_RESULTS_DELETE_FAILED] "
+                                "chat=%s search=%s message_id=%s",
+                                chat_id,
+                                session.session_id,
+                                previous_result_id,
+                                exc_info=True,
+                            )
+                            raise
                 session.ui_message_ids.discard(previous_result_id)
                 session.results_message_id = None
 
@@ -259,13 +321,52 @@ class MusicResultPresenter:
                     type(filtered_results).__name__,
                 )
                 filtered_results = []
-            results = [item for item in filtered_results if isinstance(item, dict)]
+            # Strictly cap duration at <= 900s regardless of mix/set keywords,
+            # deduplicate URLs, and sort by confidence tier (✓ -> ~ -> ?) up to 5.
+            duration_capped = [
+                item
+                for item in filtered_results
+                if isinstance(item, dict) and not _track_exceeds_duration_limit(item)
+            ]
+            ordered = [
+                item
+                for _, item in sorted(
+                    enumerate(duration_capped),
+                    key=lambda pair: (-_presentation_confidence_tier(pair[1]), pair[0]),
+                )
+            ]
+            deduped: list[dict] = []
+            seen_urls: set[str] = set()
+            for item in ordered:
+                url = str(item.get("url") or "").strip().casefold().rstrip("/")
+                if url and url in seen_urls:
+                    continue
+                if url:
+                    seen_urls.add(url)
+                deduped.append(item)
+                if len(deduped) >= 5:
+                    break
+            results = deduped
+
+            has_confirmed_candidate = any(
+                _presentation_confidence_tier(candidate) >= 2
+                for candidate in results
+            )
+            weak_lyric_singleton = (
+                session.lyric_query
+                and len(results) == 1
+                and not has_confirmed_candidate
+            )
             session.audio_results = list(results)
             session.ui_generation += 1
             session.phase = (
                 "audio_candidates"
                 if results or session.unavailable_sources
-                else "completed"
+                else (
+                    "awaiting_clue"
+                    if session.phase == "awaiting_clue"
+                    else "completed"
+                )
             )
 
             owner_id = session.owner_id
@@ -287,15 +388,59 @@ class MusicResultPresenter:
                     duration = 0
                 mins, secs = divmod(duration, 60)
                 duration_text = f"{mins}:{secs:02d}" if duration else "?"
-                title = str(track.get("title") or "Без названия").strip()
-                artist = str(
-                    track.get("artist") or "Неизвестный исполнитель"
-                ).strip()
+                version_labels = {
+                    "karaoke": "Karaoke",
+                    "instrumental": "Instrumental",
+                    "cover": "Cover",
+                    "parody": "Parody",
+                    "remix": "Remix",
+                    "nightcore": "Nightcore",
+                    "slowed_reverb": "Slowed & Reverb",
+                    "slowed": "Slowed",
+                    "speed_up": "Speed Up",
+                    "live": "Live",
+                    "acoustic": "Acoustic",
+                    "mashup": "Mashup",
+                    "bass_boosted": "Bass Boosted",
+                    "reverb": "Reverb",
+                    "8d": "8D",
+                }
+                version_type = track.get("version_type")
+                version_label = (
+                    version_labels.get(version_type)
+                    if isinstance(version_type, str)
+                    else None
+                )
+                canonical_title = str(track.get("canonical_title") or "").strip()
+                if canonical_title:
+                    explicit_version = str(
+                        track.get("version_label") or version_label or ""
+                    ).strip()
+                    if (
+                        explicit_version
+                        and explicit_version.casefold() not in canonical_title.casefold()
+                    ):
+                        full_display_title = f"{canonical_title} ({explicit_version})"
+                    else:
+                        full_display_title = canonical_title
+                else:
+                    full_display_title = str(
+                        track.get("display_title")
+                        or track.get("title")
+                        or "Без названия"
+                    ).strip()
+                title = full_display_title
+                artist_value = (
+                    track.get("canonical_artist")
+                    or track.get("display_artist")
+                    or track.get("artist")
+                )
+                artist = str(artist_value).strip() if artist_value else ""
                 if len(title) > 23:
                     title = title[:20].rstrip() + "..."
                 if len(artist) > 16:
                     artist = artist[:13].rstrip() + "..."
-                label = f"{title} — {artist}"
+                label = f"{title} — {artist}" if artist else title
                 try:
                     confidence_marker = self._music_match_marker(track)
                 except Exception:
@@ -307,40 +452,68 @@ class MusicResultPresenter:
                         exc_info=True,
                     )
                     confidence_marker = "?"
-                version_labels = {
-                    "karaoke": "караоке",
-                    "instrumental": "минус",
-                    "cover": "кавер",
-                    "parody": "пародия",
-                    "remix": "ремикс",
-                    "nightcore": "nightcore",
-                    "slowed_reverb": "slowed",
-                    "slowed": "slowed",
-                    "speed_up": "sped up",
-                    "live": "live",
-                    "acoustic": "акустика",
-                    "mashup": "mashup",
-                }
-                version_type = track.get("version_type")
-                version_label = (
-                    version_labels.get(version_type)
-                    if isinstance(version_type, str)
-                    else None
-                )
                 source = str(track.get("source", "") or "").strip()
                 parts = [duration_text]
                 if source:
-                    parts.append(source[:8])
-                if version_label:
+                    parts.append(source)
+                explicit_display_label = str(track.get("version_label") or "").strip()
+                already_in_title = bool(
+                    explicit_display_label
+                    and explicit_display_label.casefold() in full_display_title.casefold()
+                )
+                if version_label and not already_in_title:
                     parts.append(version_label)
-                button_text = f"{confidence_marker}  {label} · {' · '.join(parts)}"
-                if len(button_text) > 64:
-                    button_text = button_text[:61] + "..."
+                metadata_suffix = f" · {' · '.join(parts)}"
+                marker_prefix = f"{confidence_marker}  "
+                available_label_length = max(
+                    1, 64 - len(marker_prefix) - len(metadata_suffix)
+                )
+                if len(label) > available_label_length:
+                    if artist:
+                        separator = " — "
+                        title_length = max(
+                            1,
+                            available_label_length - len(separator) - len(artist),
+                        )
+                        if title_length < len(title):
+                            title = (
+                                title[:max(1, title_length - 3)].rstrip() + "..."
+                                if title_length > 3
+                                else title[:title_length]
+                            )
+                        label = f"{title}{separator}{artist}"
+                        if len(label) > available_label_length:
+                            artist_length = max(
+                                1, available_label_length - len(title) - len(separator)
+                            )
+                            artist = (
+                                artist[:max(1, artist_length - 3)].rstrip() + "..."
+                                if artist_length > 3
+                                else artist[:artist_length]
+                            )
+                            label = f"{title}{separator}{artist}"
+                    else:
+                        label = (
+                            label[:max(1, available_label_length - 3)].rstrip() + "..."
+                            if available_label_length > 3
+                            else label[:available_label_length]
+                        )
+                button_text = f"{marker_prefix}{label}{metadata_suffix}"
                 keyboard.add(
                     self._types.InlineKeyboardButton(
                         button_text,
                         callback_data=(
                             f"ytdl:{session.session_id}:{session.ui_generation}:{index}"
+                        ),
+                    )
+                )
+
+            if can_select_results and weak_lyric_singleton:
+                keyboard.add(
+                    self._types.InlineKeyboardButton(
+                        "Не та песня?",
+                        callback_data=(
+                            f"music:reject:{session.session_id}:{owner_id}"
                         ),
                     )
                 )
@@ -368,6 +541,12 @@ class MusicResultPresenter:
                     "Не удалось получить аудиозаписи из доступных источников. "
                     "Повтори запрос от личного аккаунта, чтобы начать новый поиск."
                 )
+            elif weak_lyric_singleton:
+                default_notice = (
+                    "Нашёл один вероятный вариант по этой строчке. "
+                    "Нажми на найденный вариант, чтобы проверить его, или «Не та песня?», "
+                    "если это не он."
+                )
             elif not results and not can_select_results:
                 default_notice = (
                     "Не удалось получить подходящие аудиозаписи. Повтори запрос "
@@ -379,18 +558,15 @@ class MusicResultPresenter:
                     "Нажми «Новый поиск» и попробуй ещё раз."
                     if not results and session.unavailable_sources
                     else (
-                        "Не удалось получить подходящие аудиозаписи. Попробуй уточнить "
-                        "название или исполнителя."
+                        "Ничего подходящего не нашлось. Попробуй уточнить название, исполнителя или прислать другую строчку."
                         if not results
                         else (
-                            "Нашёл варианты аудиозаписи. Нажми кнопку с нужной песней — я отправлю её тебе.\n"
-                            "✓ — точное совпадение · ≈ — вероятное · ? — возможная версия."
+                            "Вот что нашлось. Выбери нужный вариант:\n"
+                            "✓ — точное совпадение · ~ — вероятное · ? — возможная версия"
                         )
                     )
                 )
-            effective_notice = (
-                default_notice if not can_select_results else notice or default_notice
-            )
+            effective_notice = notice or default_notice
             sent_message = self.send_session_message(
                 chat_id,
                 session,

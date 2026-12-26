@@ -76,6 +76,7 @@ class MusicDownloadCallbackWorkflow:
         # The download workflow owns the CAS transition, guard admission and
         # queue submission. It removes the keyboard only after the worker is
         # accepted; editing here would destroy a usable keyboard on rejection.
+        session.upload_delivery_confirmed = False
         self._record_user_callback(call)
         self._start_download(
             chat_id,

@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class DailyReportService:
-    """Schedule daily reports, deliver the summary/document pair and retry failures."""
+    """Schedule daily reports, deliver one summary and retry failures."""
 
     def __init__(
         self,
@@ -280,46 +280,22 @@ class DailyReportService:
             lines.append("• Дневные счётчики недоступны")
         return "\n".join(lines)
 
-    def _send_pair(
-        self,
-        report_day: str,
-        report: dict,
-        path: Path,
-    ) -> None:
-        if not self.store.summary_sent(report_day):
-            message = _send_with_rate_limit_retry(
-                lambda: self.bot.send_message(
-                    self.admin_chat_id,
-                    self._format_message(report),
-                    parse_mode="HTML",
-                    timeout=4,
-                ),
-                stop_event=self._stop_event,
-            )
-            if message is None or getattr(message, "text", None) == DELIVERY_FALLBACK:
-                raise RuntimeError("Telegram summary message was not delivered")
-            # Telegram and SQLite cannot share a transaction. Persist the
-            # acknowledged summary before starting the second delivery step.
-            self.store.mark_summary_sent(report_day)
-
-        if self._stop_event.is_set():
-            raise RuntimeError("daily report delivery cancelled during shutdown")
-
-        def send_document():
-            with path.open("rb") as document:
-                return self.bot.send_document(
-                    self.admin_chat_id,
-                    document,
-                    caption=f"Полный JSON-отчёт Neurovia за {report['date']}",
-                    timeout=4,
-                )
-
-        document_message = _send_with_rate_limit_retry(
-            send_document,
+    def _send_pair(self, report_day: str, report: dict) -> None:
+        """Deliver the compact HTML summary once and persist Telegram confirmation."""
+        if self.store.summary_sent(report_day):
+            return
+        message = _send_with_rate_limit_retry(
+            lambda: self.bot.send_message(
+                self.admin_chat_id,
+                self._format_message(report),
+                parse_mode="HTML",
+                timeout=4,
+            ),
             stop_event=self._stop_event,
         )
-        if document_message is None:
-            raise RuntimeError("Telegram JSON document was not delivered")
+        if message is None or getattr(message, "text", None) == DELIVERY_FALLBACK:
+            raise RuntimeError("Telegram summary message was not delivered")
+        self.store.mark_summary_sent(report_day)
 
     def run_pending(self) -> int:
         """Deliver all overdue reports in order; stop at the first failed day."""
@@ -334,8 +310,8 @@ class DailyReportService:
             if report_day is None:
                 break
             try:
-                report, path = self.store.load_or_create_report(report_day)
-                self._send_pair(report_day, report, path)
+                report, _snapshot_path = self.store.load_or_create_report(report_day)
+                self._send_pair(report_day, report)
             except Exception as exc:
                 logger.warning(
                     "daily_report.delivery_failed | day=%s | error=%s",

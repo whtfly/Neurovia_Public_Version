@@ -62,7 +62,7 @@ class LyricsGeniusCandidateSearchMixin:
 
         try:
             response = self._call_genius(
-                genius.search_lyrics,
+                getattr(genius, "search_lyrics", None),
                 query,
                 per_page=10,
                 cancel_event=cancel_event,
@@ -70,11 +70,14 @@ class LyricsGeniusCandidateSearchMixin:
                 outcome_recorder=outcome_recorder,
             )
             return self._collect_hits(response) if response else []
-        except Exception:
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            error_type = getattr(exc, "error_type", None) or type(exc).__name__
             logger.debug(
-                "Genius lyric search не сработал. query_len=%s",
+                "Genius lyric search не сработал. query_len=%s status_code=%s error_type=%s",
                 len(query),
-                exc_info=True,
+                status_code if status_code is not None else "-",
+                error_type,
             )
             return []
 
@@ -98,11 +101,15 @@ class LyricsGeniusCandidateSearchMixin:
             )
             if not isinstance(response, dict):
                 return None, []
-        except Exception:
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            error_type = getattr(exc, "error_type", None) or type(exc).__name__
             logger.debug(
-                "Genius artist lookup не сработал. query_len=%s",
+                "Genius artist lookup не сработал. query_len=%s "
+                "status_code=%s error_type=%s",
                 len(query),
-                exc_info=True,
+                status_code if status_code is not None else "-",
+                error_type,
             )
             return None, []
 

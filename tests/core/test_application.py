@@ -624,67 +624,10 @@ def test_application_keeps_dependencies_open_when_supervised_work_does_not_stop(
     assert groq.close_calls == 0
 
 
-def test_application_syncs_online_and_offline_status_around_polling(monkeypatch):
-    monkeypatch.setattr(application_module, "configure_bot_commands", lambda bot: None)
-    bot = FakeBot([KeyboardInterrupt()])
-    status_sync = Mock()
-    app = Application(
-        bot,
-        FakeGroq(),
-        FakeService(),
-        bot_status_sync=status_sync,
-    )
-    app._lifecycle_client.start = lambda **_kwargs: True
-    app._lifecycle_client.stop = lambda: True
+def test_application_maintenance_transitions_remain_available():
+    app = Application(FakeBot([]), FakeGroq(), FakeService())
 
-    app.start()
-
-    assert [call.args[0] for call in status_sync.sync.call_args_list] == [
-        "online",
-        "offline",
-    ]
-
-
-def test_application_syncs_maintenance_transitions():
-    status_sync = Mock()
-    app = Application(
-        FakeBot([]),
-        FakeGroq(),
-        FakeService(),
-        bot_status_sync=status_sync,
-    )
-
-    app._telegram_identity_ready = True
     app.set_maintenance(True)
+    assert app._maintenance_state["enabled"] is True
     app.set_maintenance(False)
-
-    assert [call.args[0] for call in status_sync.sync.call_args_list] == [
-        "maintenance",
-        "online",
-    ]
-
-
-def test_maintenance_requested_before_get_me_is_applied_after_identity(monkeypatch):
-    monkeypatch.setattr(application_module, "configure_bot_commands", lambda bot: None)
-    bot = FakeBot([KeyboardInterrupt()])
-    status_sync = Mock()
-    app = Application(
-        bot,
-        FakeGroq(),
-        FakeService(),
-        bot_status_sync=status_sync,
-    )
-
-    def start_lifecycle(**_kwargs):
-        app.set_maintenance(True)
-        return True
-
-    app._lifecycle_client.start = start_lifecycle
-    app._lifecycle_client.stop = lambda: True
-
-    app.start()
-
-    assert [call.args[0] for call in status_sync.sync.call_args_list] == [
-        "maintenance",
-        "offline",
-    ]
+    assert app._maintenance_state["enabled"] is False

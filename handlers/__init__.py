@@ -49,7 +49,7 @@ def register_handlers(
     admission_pipeline,
 ):
     """Подключает музыкальные, мультимедийные и пользовательские обработчики."""
-    music_pending = ModeManager(ttl_seconds=30 * 60)
+    music_pending = ModeManager()
 
     if admission_pipeline is None:
         raise ValueError("admission_pipeline must be configured before handler registration")
@@ -90,11 +90,8 @@ def register_handlers(
         ai_service,
         user_repository,
         music_pending,
-        music_service=music_service,
-        on_music_search=execute_music_search,
         cancel_music_search=cancel_music_search,
         cancel_popular_search=cancel_popular_search,
-        request_guard=request_guard,
     )
     if subscription_handlers is not None:
         subscription_handlers.set_start_handler(start_handler)
@@ -110,6 +107,29 @@ def register_handlers(
         task_queue_factory=lambda **options: MusicTaskQueue(**options),
     )
 
+    def route_media_input(message, user_text, mode_state, admission_context=None, on_admitted=None):
+        """Dispatch recognized media text through the active music mode owner."""
+        if mode_state is not None and mode_state.mode == "popular":
+            popular_route = getattr(shutdown_popular_search, "route_media_input", None)
+            if callable(popular_route):
+                return popular_route(
+                    message,
+                    user_text,
+                    mode_state,
+                    admission_context=admission_context,
+                )
+            return False
+        music_route = getattr(execute_music_search, "route_media_input", None)
+        if not callable(music_route):
+            return False
+        return music_route(
+            message,
+            user_text,
+            mode_state,
+            admission_context=admission_context,
+            on_admitted=on_admitted,
+        )
+
     shutdown_media_workers = register_media_handlers(
         bot,
         ai_service,
@@ -118,6 +138,8 @@ def register_handlers(
         cancel_music_search=cancel_music_search,
         request_guard=request_guard,
         cancel_popular_search=cancel_popular_search,
+        music_pending=music_pending,
+        route_music_input=route_media_input,
     )
 
     register_message_handlers(

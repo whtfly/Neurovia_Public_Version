@@ -11,6 +11,8 @@ from typing import Any, cast
 
 import yt_dlp
 
+from music.domain.metadata_sanitizer import clean_artist_name
+from music.domain.text_normalization import normalize_match_text
 from music.infrastructure.provider_runtime import (
     _YtDlpLogger,
     abandon_provider_probe,
@@ -103,11 +105,44 @@ class YtDlpMetadataMixin:
                 return None
             if not isinstance(info, dict):
                 return None
+            is_playlist = bool(
+                info.get("entries")
+                or str(info.get("_type") or "").casefold() in {"playlist", "multi_video"}
+            )
 
             artist_value = info.get("artist")
             artist = str(artist_value).strip() if artist_value else None
-            uploader = str(info.get("uploader") or "").strip() or None
+            uploader = str(
+                info.get("uploader") or info.get("creator") or ""
+            ).strip() or None
             channel = str(info.get("channel") or uploader or "").strip() or None
+            if source == "SoundCloud" and not artist:
+                # SoundCloud titles frequently contain only the track name;
+                # use a real uploader identity when yt-dlp has no artist field.
+                uploader_artist = next(
+                    (
+                        cleaned
+                        for value in (
+                            info.get("uploader"),
+                            info.get("creator"),
+                            info.get("channel"),
+                        )
+                        if (cleaned := clean_artist_name(value))
+                    ),
+                    None,
+                )
+                track_title = str(
+                    info.get("title")
+                    or candidate.get("provider_title")
+                    or candidate.get("title")
+                    or ""
+                ).strip()
+                if (
+                    uploader_artist
+                    and normalize_match_text(uploader_artist)
+                    != normalize_match_text(track_title)
+                ):
+                    artist = uploader_artist
             duration_value = info.get("duration")
             try:
                 duration = (
@@ -129,6 +164,9 @@ class YtDlpMetadataMixin:
                 "uploader": uploader,
                 "channel": channel,
                 "duration": duration,
+                "title": str(info.get("title") or "").strip() or None,
+                "webpage_url": str(info.get("webpage_url") or "").strip() or None,
+                "is_playlist": is_playlist,
                 # Extraction completed even when yt-dlp has no explicit artist.
                 # Artist identity is represented independently from flat metadata.
                 "is_flat": False,

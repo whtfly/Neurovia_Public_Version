@@ -8,8 +8,6 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
-from core.bot_status import load_bot_status_settings
-
 from core.timezone_config import (
     BOT_TZ as BOT_TZ,
     BOT_TIMEZONE_LABEL as BOT_TIMEZONE_LABEL,
@@ -66,13 +64,13 @@ GROQ_API_KEY = get_required_env("GROQ_API_KEY")
 
 # Необязательные настройки
 GENIUS_TOKEN = os.getenv("GENIUS_TOKEN")
-
-BOT_STATUS_SETTINGS = load_bot_status_settings()
-BOT_STATUS_SYNC_ENABLED = BOT_STATUS_SETTINGS.enabled
-BOT_BASE_NAME = BOT_STATUS_SETTINGS.base_name
-BOT_STATUS_NAME_ONLINE = BOT_STATUS_SETTINGS.online_suffix
-BOT_STATUS_NAME_MAINTENANCE = BOT_STATUS_SETTINGS.maintenance_suffix
-BOT_STATUS_NAME_OFFLINE = BOT_STATUS_SETTINGS.offline_suffix
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip() or None
+GEMINI_FAST_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemma-4-31b-it",
+    "gemma-4-26b-it",
+)
 
 
 def _parse_yt_dlp_proxy() -> str | None:
@@ -242,6 +240,9 @@ GROQ_CHAT_MODEL = "openai/gpt-oss-120b"
 GROQ_CLASSIFIER_MODEL = "openai/gpt-oss-20b"
 GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
 GROQ_WHISPER_MODEL = "whisper-large-v3"
+GROQ_LYRICS_RESOLVER_MODEL = (
+    os.getenv("GROQ_LYRICS_RESOLVER_MODEL", "").strip() or GROQ_CHAT_MODEL
+)
 
 # Лимиты организации Groq для текущего тарифа. Для каждой модели действует
 # отдельный бюджет; значения можно переопределить через переменные окружения.
@@ -292,7 +293,7 @@ REQUEST_GUARD_MIN_INTERVAL_SECONDS = _get_nonnegative_float_env(
 
 # Ограничения
 MAX_HISTORY_MESSAGES = 30
-MAX_HISTORY_CONTEXT_MESSAGES = int(os.getenv("MAX_HISTORY_CONTEXT_MESSAGES", "6"))
+MAX_HISTORY_CONTEXT_MESSAGES = int(os.getenv("MAX_HISTORY_CONTEXT_MESSAGES", "8"))
 MAX_HISTORY_CONTEXT_CHARS = int(os.getenv("MAX_HISTORY_CONTEXT_CHARS", "2400"))
 MAX_VOICE_DURATION = 60
 # Оставляет запас относительно ограничения Telegram Bot API на загрузку 50 MiB.

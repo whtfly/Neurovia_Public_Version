@@ -66,7 +66,7 @@ def log_music_lyrics_event(
         reason or "-",
         error_type or "-",
     )
-    if action in {"lyrics_lookup", "lyrics_continue_lookup"} and status in {
+    if action == "lyrics_lookup" and status in {
         "success",
         "not_found",
         "failed",

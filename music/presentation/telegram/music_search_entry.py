@@ -4,10 +4,38 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 from collections.abc import Callable
 
-from music.application.search_intent import MAX_MUSIC_CLUE_LENGTH
+from music.application.search_intent import (
+    MAX_MUSIC_CLUE_LENGTH,
+    is_gibberish_or_spam_input,
+    is_keyboard_spam_input,
+)
+from music.domain.direct_music_url import (
+    is_direct_music_playlist_url,
+    parse_direct_music_url,
+)
 from music.presentation.telegram.session import MusicSearchSession
+
+
+_INVALID_MUSIC_INPUT_MESSAGE = "Напиши название трека или имя исполнителя буквами."
+_UNSUPPORTED_MUSIC_SITE_MESSAGE = (
+    "Этот сайт не поддерживается — отправь название трека или ссылку с YouTube / SoundCloud"
+)
+_DIRECT_PLAYLIST_MESSAGE = (
+    "Ролик слишком длинный (больше 15 минут) или это плейлист — пришли ссылку на конкретный трек"
+)
+
+
+def _is_direct_playlist_url(url: str, provider: str) -> bool:
+    """Keep the Telegram entry API while delegating URL policy to domain."""
+    return is_direct_music_playlist_url(url, provider)
+
+
+def _parse_direct_music_url(value: str) -> tuple[str, str] | None:
+    """Keep the Telegram entry API while delegating URL policy to domain."""
+    return parse_direct_music_url(value)
 
 
 class MusicSearchEntryWorkflow:
@@ -129,6 +157,13 @@ class MusicSearchEntryWorkflow:
                 self._request_guard.release(guard_id)
                 guard_id = None
 
+        direct_url = _parse_direct_music_url(raw_query)
+        if is_gibberish_or_spam_input(raw_query) and direct_url is None:
+            notify_rejected()
+            release_transferred_guard()
+            self._bot.send_message(chat_id, _INVALID_MUSIC_INPUT_MESSAGE)
+            return
+
         if self._is_shutdown():
             notify_rejected()
             release_transferred_guard()
@@ -144,8 +179,31 @@ class MusicSearchEntryWorkflow:
                 "Поиск музыки не запущен: пустой запрос. Чат: %s.", chat_id
             )
             self._bot.send_message(
-                chat_id, "Напиши название или несколько слов из песни."
+                chat_id, _INVALID_MUSIC_INPUT_MESSAGE
             )
+            return
+
+        direct_url = _parse_direct_music_url(raw_query)
+        has_url_scheme = bool(re.search(r"https?://", raw_query or "", re.IGNORECASE))
+        if has_url_scheme and (direct_url is None or not direct_url[0]):
+            notify_rejected()
+            release_transferred_guard()
+            self._bot.send_message(chat_id, _UNSUPPORTED_MUSIC_SITE_MESSAGE)
+            return
+        if direct_url is not None and _is_direct_playlist_url(*direct_url):
+            notify_rejected()
+            release_transferred_guard()
+            self._bot.send_message(chat_id, _DIRECT_PLAYLIST_MESSAGE)
+            return
+
+        if not any(character.isalnum() for character in query):
+            notify_rejected()
+            release_transferred_guard()
+            self._logger.info(
+                "[MUSIC][SESSION][REJECTED] chat=%s reason=no_alphanumeric_input",
+                chat_id,
+            )
+            self._bot.send_message(chat_id, _INVALID_MUSIC_INPUT_MESSAGE)
             return
 
         if len(query) > MAX_MUSIC_CLUE_LENGTH:
@@ -313,6 +371,59 @@ class MusicSearchEntryWorkflow:
             else ""
         )
 
+        if is_keyboard_spam_input(query):
+            self._logger.info(
+                "[MUSIC][SEARCH][KEYBOARD_SPAM_DIRECT_AUDIO] chat=%s search=%s",
+                chat_id,
+                session.session_id,
+            )
+            try:
+                status_message = self._send_session_message(
+                    chat_id,
+                    session,
+                    f"{upload_warning}Ищу «{query}»…",
+                    track_status=True,
+                )
+                if status_message is None:
+                    self._release_unowned_session_guard(session)
+                    return
+            except Exception:
+                self._release_unowned_session_guard(session)
+                raise
+            # MusicSearch applies the strict 900-second candidate duration cap.
+            self._search_audio(chat_id, session, query)
+            return
+
+        if direct_url is not None:
+            url, provider = direct_url
+            try:
+                status_message = self._send_session_message(
+                    chat_id,
+                    session,
+                    f"{upload_warning}Проверяю ссылку {provider}…",
+                    track_status=True,
+                )
+                if status_message is None:
+                    self._release_unowned_session_guard(session)
+                    return
+            except Exception:
+                self._release_unowned_session_guard(session)
+                raise
+            self._search_audio(
+                chat_id,
+                session,
+                url,
+                song_candidates=[
+                    {
+                        "_direct_track": True,
+                        "_direct_url": True,
+                        "url": url,
+                        "source": provider,
+                    }
+                ],
+            )
+            return
+
         if direct_track:
             artist = str(direct_track.get("artist") or "").strip()
             title = str(direct_track.get("title") or "").strip()
@@ -332,7 +443,11 @@ class MusicSearchEntryWorkflow:
                 )
                 return
 
-            exact_track = {"artist": artist, "title": title}
+            exact_track = {
+                "artist": artist,
+                "title": title,
+                "_direct_track": True,
+            }
             direct_query = f"{provider_artist} — {provider_title}"
             self._logger.info(
                 "[MUSIC][ARTIST_POPULAR][DIRECT_AUDIO_SEARCH] artist_len=%s title_len=%s chat=%s search=%s",
@@ -346,8 +461,7 @@ class MusicSearchEntryWorkflow:
                 status_message = self._send_session_message(
                     chat_id,
                     session,
-                    f"{upload_warning}<b>🎵 Ищу аудиозапись:</b> <code>{track_label}</code>\n\n"
-                    "<i>Пока ничего делать не нужно — пришлю подходящие варианты.</i>",
+                    f"{upload_warning}<b> Ищу аудио:</b> <code>{track_label}</code>\n\n",
                     parse_mode="HTML",
                     track_status=True,
                 )
@@ -379,8 +493,7 @@ class MusicSearchEntryWorkflow:
                     status_message = self._send_session_message(
                         chat_id,
                         session,
-                        f"{upload_warning}<b>Ищу аудио:</b> <code>{track_label}</code>\n\n"
-                        "<i>Пока ничего делать не нужно — пришлю подходящие варианты.</i>",
+                        f"{upload_warning}<b>Ищу аудио:</b> <code>{track_label}</code>\n\n",
                         parse_mode="HTML",
                         track_status=True,
                     )
@@ -398,6 +511,40 @@ class MusicSearchEntryWorkflow:
                 )
                 return
 
+        # A compact single token is much more likely to be an artist name
+        # than a lyric fragment. Avoid the slow Genius/LRCLIB lyric-search path.
+        if (
+            len(query) <= 25
+            and len(query.split()) == 1
+            and not any(separator in query for separator in ("-", "—", "–"))
+        ):
+            self._logger.info(
+                "[MUSIC][ARTIST][SINGLE_WORD_DIRECT_SEARCH] query_len=%s chat=%s search=%s",
+                len(query),
+                chat_id,
+                session.session_id,
+            )
+            try:
+                sent_message = self._send_session_message(
+                    chat_id,
+                    session,
+                    f"{upload_warning}Ищу «{query}»…",
+                    track_status=True,
+                )
+                if sent_message is None:
+                    self._release_unowned_session_guard(session)
+                    return
+            except Exception:
+                self._clear_session_guard(session)
+                raise
+            self._search_audio(
+                chat_id,
+                session,
+                query,
+                expected={"artist": query},
+            )
+            return
+
         artist_query = self._extract_artist_search_query(query)
         if artist_query:
             self._logger.info(
@@ -410,8 +557,7 @@ class MusicSearchEntryWorkflow:
                 sent_message = self._send_session_message(
                     chat_id,
                     session,
-                    f"{upload_warning}🎵 Ищу аудиозаписи исполнителя: {artist_query}.\n"
-                    "Пока ничего делать не нужно — пришлю найденные варианты.",
+                    f"{upload_warning}Ищу «{artist_query}»…",
                     track_status=True,
                 )
                 if sent_message is None:
@@ -432,8 +578,7 @@ class MusicSearchEntryWorkflow:
             sent_message = self._send_session_message(
                 chat_id,
                 session,
-                f"{upload_warning}🎵 Ищу песню по этому фрагменту текста:\n«{query}»\n"
-                "Проверю, к какой песне он относится, и подберу аудиозаписи.",
+                f"{upload_warning}Ищу «{query}»…",
                 track_status=True,
             )
             if sent_message is None:

@@ -58,12 +58,90 @@ _MUSIC_FEEDBACK_ONLY = {
     "неправильно",
 }
 
+_KEYBOARD_ROWS = (
+    "qwertyuiop",
+    "asdfghjkl",
+    "zxcvbnm",
+    "йцукенгшщзхъ",
+    "фывапролджэ",
+    "ячсмитьбю",
+)
+_KEYBOARD_SEQUENCES = tuple(
+    seq[index : index + 5]
+    for row in _KEYBOARD_ROWS
+    for seq in (row, row[::-1])
+    for index in range(len(row) - 4)
+)
+
 
 def normalize_music_text(text: str) -> str:
     """Normalize punctuation and spacing while preserving words."""
     text = (text or "").lower().replace("ё", "е")
     text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
     return " ".join(text.split())
+
+
+def is_gibberish_or_spam_input(text: str) -> bool:
+    """Reject only inputs that cannot represent a searchable music query."""
+    raw = (text or "").strip()
+    if not raw or raw.startswith("/"):
+        return True
+    if any("\u2800" <= character <= "\u28ff" for character in raw):
+        return True
+    return not any(character.isalnum() for character in raw)
+
+
+def is_keyboard_spam_input(text: str) -> bool:
+    """Identify keyboard mashes that should use direct audio search, not AI."""
+    raw = (text or "").strip()
+    if is_gibberish_or_spam_input(raw):
+        return False
+
+    normalized = normalize_music_text(raw)
+    compact = "".join(character for character in raw.casefold() if character.isalpha())
+    if len(compact) < 5:
+        return False
+
+    if any(
+        marker in normalized
+        for marker in ("ghbdtn", "руддщ", "qwerty", "фывапролдж")
+    ):
+        return True
+
+    if re.search(r"(.)\1{2,}", compact):
+        return True
+
+    keyboard_coordinates = {
+        character: (row_index, column_index)
+        for row_index, row in enumerate(_KEYBOARD_ROWS)
+        for column_index, character in enumerate(row)
+    }
+    for token in normalized.split():
+        if any(sequence in token for sequence in _KEYBOARD_SEQUENCES):
+            return True
+        adjacent_pairs = list(zip(token, token[1:]))
+        if adjacent_pairs:
+            keyboard_adjacent = sum(
+                left in keyboard_coordinates
+                and right in keyboard_coordinates
+                and keyboard_coordinates[left][0] == keyboard_coordinates[right][0]
+                and abs(
+                    keyboard_coordinates[left][1] - keyboard_coordinates[right][1]
+                ) == 1
+                for left, right in adjacent_pairs
+            )
+            if keyboard_adjacent / len(adjacent_pairs) > 0.6:
+                return True
+
+    letters = [character for character in compact if character.isalpha()]
+    vowels = set("aeiouyаеёиоуыэюя")
+    if (
+        len(letters) >= 6
+        and sum(character in vowels for character in letters) / len(letters) < 0.15
+    ):
+        return True
+
+    return False
 
 
 def clean_music_clue(text: str) -> str:
@@ -105,9 +183,15 @@ def clean_music_clue(text: str) -> str:
     )
     clue = re.sub(
         r"^\s*(?:(?:ну|а|да|привет|здравствуй|здравствуйте|слушай|пожалуйста)\s+)*"
-        r"(?:спой|кинь|скинь|найди|ищи|скачай|отправь)\s+"
+        r"(?:спой|кинь|скинь|найди|найти|ищи|искать|ищу|скачай|отправь)\s+"
         r"(?:(?:мне|эту|этот|эти|это|этого|новую)\s+)*"
         r"(?:пес\w*|трек\w*|музык\w*)\s+",
+        "",
+        clue,
+        flags=re.IGNORECASE,
+    )
+    clue = re.sub(
+        r"^\s*(?:искать|найти|найди|ищи|скачай)\s+(?=\S)",
         "",
         clue,
         flags=re.IGNORECASE,
@@ -332,16 +416,29 @@ def is_short_music_clue(text: str) -> bool:
 
 
 def detect_music_variant(text: str) -> str | None:
-    """Extract an explicit version modifier from a music-search follow-up."""
+    """Extract an explicit version modifier from a primary or follow-up query."""
     normalized = normalize_music_text(text)
+    if not normalized:
+        return None
     variants = (
-        ("slowed reverb", ("slowed reverb", "slowed + reverb")),
+        (
+            "slowed reverb",
+            (
+                "slowed reverb",
+                "slowed and reverb",
+                "слоуед реверб",
+                "словед реверб",
+                "замедленная с ревербом",
+            ),
+        ),
         (
             "speed up",
             (
                 "speed up",
                 "sped up",
                 "speedup",
+                "спид ап",
+                "спидап",
                 "ускоренная",
                 "ускоренный",
                 "ускоренное",
@@ -356,6 +453,8 @@ def detect_music_variant(text: str) -> str | None:
             (
                 "slowed",
                 "slow version",
+                "слоуед",
+                "словед",
                 "замедленная",
                 "замедленный",
                 "замедленное",
@@ -363,9 +462,25 @@ def detect_music_variant(text: str) -> str | None:
                 "замедленную",
             ),
         ),
-        ("nightcore", ("nightcore",)),
+        ("nightcore", ("nightcore", "найткор")),
+        ("remix", ("remix", "ремикс")),
+        ("cover", ("cover", "кавер")),
+        (
+            "instrumental",
+            (
+                "instrumental",
+                "инструментал",
+                "минусовка",
+                "минусовку",
+                "минус",
+                "без слов",
+            ),
+        ),
+        ("karaoke", ("karaoke", "караоке")),
+        ("live", ("live", "лайв", "живой звук", "концертная", "концертный")),
     )
     for canonical, phrases in variants:
-        if any(phrase in normalized for phrase in phrases):
-            return canonical
+        for phrase in phrases:
+            if re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", normalized):
+                return canonical
     return None

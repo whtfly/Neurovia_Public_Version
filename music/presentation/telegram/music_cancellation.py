@@ -71,7 +71,7 @@ class MusicCancellationWorkflow:
         """Reject new work, stop dispatch, and cancel every active session."""
         self._music_worker_manager.mark_shutdown()
         self._music_task_queue.begin_shutdown()
-        self.cancel(chat_id=None, shutdown=False)
+        self.cancel(chat_id=None, shutdown=False, cancel_completed=True)
 
     def wait_for_shutdown(self, timeout: float = 5.0) -> bool:
         """Wait for music workers after begin_shutdown has been called."""
@@ -85,8 +85,14 @@ class MusicCancellationWorkflow:
         shutdown: bool = False,
         wait_timeout: float = 5.0,
         clear_awaiting_clue: bool = False,
+        cancel_completed: bool = False,
     ) -> bool | None:
-        """Cancel matching sessions and optionally wait for queue shutdown."""
+        """Cancel active sessions and optionally wait for queue shutdown.
+
+        Completed result sessions remain available to their Telegram callbacks
+        during ordinary user cancellation. Shutdown explicitly opts into
+        invalidating every session.
+        """
         if clear_awaiting_clue:
             if (
                 chat_id is None
@@ -160,7 +166,8 @@ class MusicCancellationWorkflow:
             affected_items = [
                 (key, session)
                 for key, session in candidates
-                if self._session_store.cancel_if_current(key[0], session)
+                if (cancel_completed or shutdown or session.phase != "completed")
+                and self._session_store.cancel_if_current(key[0], session)
             ]
             upload_may_complete = any(
                 session.upload_in_progress for _key, session in affected_items
@@ -180,6 +187,7 @@ class MusicCancellationWorkflow:
                 chat_id,
                 actor_id=actor_id,
                 preserve_active_session=True,
+                preserve_lyrics_page_markup=True,
             )
         else:
             for affected_chat_id in dict.fromkeys(
@@ -188,6 +196,7 @@ class MusicCancellationWorkflow:
                 self._delete_music_screen(
                     affected_chat_id,
                     preserve_active_session=True,
+                    preserve_lyrics_page_markup=True,
                 )
 
         if affected:

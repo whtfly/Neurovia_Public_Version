@@ -11,8 +11,6 @@ from music.application.music_search_policy import (
 )
 from music.application.search_intent import (
     detect_music_variant,
-    is_artist_hint,
-    is_music_refinement,
 )
 from music.presentation.telegram.session import MusicSearchSession
 
@@ -28,13 +26,27 @@ def _detect_session_music_variant(session, user_text: str) -> str | None:
 
 
 def _should_ignore_long_audio_refinement(session, user_text: str) -> bool:
-    """Keep ordinary long chat messages out of an active audio-candidate session."""
+    """Ignore conversational prose that is not a clue or version request."""
+    if session.phase not in {"audio_candidates", "completed"}:
+        return True
+    if _detect_session_music_variant(session, user_text):
+        return False
+    words = user_text.split()
+    normalized = " ".join(user_text.casefold().split())
+    conversational_verbs = (
+        "расскажи",
+        "объясни",
+        "переведи",
+        "пошути",
+        "напиши",
+        "подскажи",
+        "посоветуй",
+    )
     return (
-        session.phase == "audio_candidates"
-        and len(user_text.split()) >= 4
-        and not _detect_session_music_variant(session, user_text)
-        and not is_music_refinement(user_text)
-        and not is_artist_hint(user_text)
+        not words
+        or len(words) > 8
+        or _looks_like_non_music_request(user_text)
+        or any(verb in normalized.split() for verb in conversational_verbs)
     )
 
 
@@ -44,19 +56,19 @@ def _music_match_marker(track: dict) -> str:
     if identity_status == "alternative":
         return "?"
     if identity_status == "uncertain":
-        return "≈"
+        return "~"
     if identity_status == "confirmed":
         return "✓"
 
     confidence = track.get("match_confidence")
     if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
-        return "✓" if confidence >= 0.8 else "≈" if confidence >= 0.5 else "?"
+        return "✓" if confidence >= 0.8 else "~" if confidence >= 0.5 else "?"
 
     normalized = str(confidence or "").casefold()
     if normalized == "high":
         return "✓"
     if normalized == "medium":
-        return "≈"
+        return "~"
     return "?"
 
 

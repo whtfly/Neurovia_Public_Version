@@ -19,7 +19,6 @@ class MusicLyricsPagePresenter:
         lyrics_service,
         lyrics_key: Callable,
         get_lyrics_pages: Callable,
-        get_lyrics_mode: Callable,
         get_lyrics_title: Callable,
         set_lyrics_last_page: Callable,
         store_lyrics_state: Callable,
@@ -35,7 +34,6 @@ class MusicLyricsPagePresenter:
         self._lyrics_service = lyrics_service
         self._lyrics_key = lyrics_key
         self._get_lyrics_pages = get_lyrics_pages
-        self._get_lyrics_mode = get_lyrics_mode
         self._get_lyrics_title = get_lyrics_title
         self._set_lyrics_last_page = set_lyrics_last_page
         self._store_lyrics_state = store_lyrics_state
@@ -50,8 +48,7 @@ class MusicLyricsPagePresenter:
         track_id: str,
         page_index: int,
     ):
-        """Build previous, next, continuation, rejection, and menu controls."""
-        cache_key = self._lyrics_key(scope_key, track_id)
+        """Build pagination, rejection, and menu controls."""
         pages = self._get_lyrics_pages(scope_key, track_id) or []
         buttons = []
         if page_index > 0:
@@ -63,6 +60,14 @@ class MusicLyricsPagePresenter:
                     ),
                 )
             )
+        buttons.append(
+            self._types.InlineKeyboardButton(
+                f"{page_index + 1}/{len(pages)}",
+                callback_data=(
+                    f"music:lyrics:page:{track_id}:{page_index}:{scope_key[1]}"
+                ),
+            )
+        )
         if page_index + 1 < len(pages):
             buttons.append(
                 self._types.InlineKeyboardButton(
@@ -75,15 +80,6 @@ class MusicLyricsPagePresenter:
         keyboard = self._types.InlineKeyboardMarkup(row_width=2)
         if buttons:
             keyboard.row(*buttons)
-        if self._get_lyrics_mode(cache_key) == "continue":
-            keyboard.add(
-                self._types.InlineKeyboardButton(
-                    "Продолжить песню",
-                    callback_data=(
-                        f"music:lyrics:continue:{track_id}:{page_index}:{scope_key[1]}"
-                    ),
-                )
-            )
         with self._sessions_lock:
             active_session = self._sessions.get(scope_key)
         if active_session is not None and active_session.candidates:
@@ -138,7 +134,6 @@ class MusicLyricsPagePresenter:
         message_id: int | None = None,
     ) -> None:
         """Render one lyrics page or edit the message that already owns it."""
-        cache_key = self._lyrics_key(scope_key, track_id)
         pages = self._get_lyrics_pages(scope_key, track_id)
         if not pages or not 0 <= page_index < len(pages):
             return
@@ -163,7 +158,7 @@ class MusicLyricsPagePresenter:
                 reply_markup=markup,
                 parse_mode=None,
             )
-        self._set_lyrics_last_page(cache_key, page_index)
+        self._set_lyrics_last_page(self._lyrics_key(scope_key, track_id), page_index)
 
     @staticmethod
     def _format_page(pages: list[str], page_index: int) -> str:
@@ -175,7 +170,6 @@ class MusicLyricsPagePresenter:
         track_id: str,
     ) -> list[str]:
         """Restore an LRCLIB text from persistent cache after RAM loss."""
-        cache_key = self._lyrics_key(scope_key, track_id)
         pages = self._get_lyrics_pages(scope_key, track_id)
         if pages:
             return pages
@@ -211,7 +205,6 @@ class MusicLyricsPagePresenter:
                 f"{record.get('artistName') or 'Неизвестный исполнитель'} — "
                 f"{record.get('trackName') or 'Без названия'}"
             ),
-            self._get_lyrics_mode(cache_key) or "lyrics",
             make_active=False,
         )
         return pages

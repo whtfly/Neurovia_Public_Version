@@ -16,7 +16,7 @@ from core.privacy import sanitize_sensitive_text
 
 logger = logging.getLogger("music.provider")
 
-PROVIDER_SEARCH_TIMEOUT = 11
+PROVIDER_SEARCH_TIMEOUT = 18.0
 PROVIDER_SLOT_WAIT_TIMEOUT = 2.0
 DOWNLOAD_SLOT_WAIT_TIMEOUT = 15.0
 DOWNLOAD_TIMEOUT_SECONDS = 180.0
@@ -390,32 +390,27 @@ class _YtDlpLogger:
         logger.error("%s", self._sanitize(message))
 
 
-YOUTUBE_PLAYER_CLIENT_PROFILES = (
-    ("android_vr", "web"),
-    ("tv_embedded", "ios"),
-    ("mweb", "web_safari"),
-)
-
-
 class YtDlpOptionsBuilder:
     """Build isolated yt-dlp options without leaking proxy settings to other hosts."""
 
     def __init__(self, *, proxy, player_clients, node_path, ffmpeg_path) -> None:
         self._proxy = proxy
-        self._player_clients = tuple(player_clients)
+        # The legacy TV client may select slow/DRM-gated formats. Keep the
+        # configured client order while excluding it from every yt-dlp path.
+        self._player_clients = tuple(
+            client for client in player_clients
+            if str(client).strip().casefold() != "tv"
+        ) or ("ios", "web")
         self._node_path = node_path
         self._ffmpeg_path = ffmpeg_path
 
     def build(self, options: dict) -> dict:
         """Apply executable, player-client and YouTube-only egress options."""
         youtube_egress = bool(options.pop("_neurovia_youtube_egress", False))
-        profile = options.pop("_neurovia_player_client_profile", None)
+        options.pop("_neurovia_player_client_profile", None)
         extractor_args = options.setdefault("extractor_args", {})
         youtube_args = extractor_args.setdefault("youtube", {})
-        if profile is not None:
-            youtube_args["player_client"] = list(profile)
-        else:
-            youtube_args.setdefault("player_client", list(self._player_clients))
+        youtube_args["player_client"] = list(self._player_clients)
         if youtube_egress and self._proxy:
             options["proxy"] = self._proxy
         if self._node_path:

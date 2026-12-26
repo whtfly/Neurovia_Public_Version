@@ -1,6 +1,7 @@
 """Shared Telegram handler utilities for logging, delivery, and request flow."""
 
 import inspect
+import json
 import logging
 import math
 import threading
@@ -218,7 +219,7 @@ def log_incoming(
     *,
     message_content_override=_UNSET_MESSAGE_CONTENT,
 ) -> str:
-    """Формирует событие входящего сообщения без записи пользовательского содержимого."""
+    """Формирует событие входящего сообщения; текст включается только по явному запросу вызывающего кода."""
     actor_id = get_message_actor_id(message)
     if actor_id is not None:
         try:
@@ -265,6 +266,12 @@ def log_incoming(
     ]
     if normalized_media_type not in _MESSAGE_TYPE_ALIASES:
         fields.append(f"action={media_type}")
+    if message_type == "text" and message_content_override is not _UNSET_MESSAGE_CONTENT:
+        content = str(message_content_override or "").strip()
+        if content:
+            # Keep the original query readable while bounding log volume.
+            content = content[:1000]
+            fields.append(f"text={json.dumps(content, ensure_ascii=False)}")
     if delay > 5:
         fields.extend((f"delayed_by={delay}s", f"telegram_time={real_time}"))
 

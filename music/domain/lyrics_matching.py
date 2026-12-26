@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 from typing import Any
 
 from music.domain.text_normalization import normalize_match_text
@@ -54,6 +55,21 @@ _LYRIC_IGNORED_WORDS = {
     "которая",
     "которые",
 }
+
+
+def _artist_name_similarity(expected: object, actual: object) -> float:
+    """Compare artist names, treating spacing and punctuation as insignificant."""
+    expected_compact = re.sub(r"[\W_]+", "", str(expected or "").casefold())
+    actual_compact = re.sub(r"[\W_]+", "", str(actual or "").casefold())
+    if not expected_compact or not actual_compact:
+        return 0.0
+    if expected_compact == actual_compact:
+        return 1.0
+    return SequenceMatcher(
+        None,
+        normalize_match_text(str(expected or "")),
+        normalize_match_text(str(actual or "")),
+    ).ratio()
 
 
 def _significant_lyric_words(value: str) -> list[str]:

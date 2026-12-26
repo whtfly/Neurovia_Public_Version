@@ -8,14 +8,15 @@
 
 ## Features
 
-- **AI assistant:** conversational AI with history, specialized roles, help with learning and programming, translation, writing, and humor.
-- **Music:** audio search and downloads, song lyrics, track continuation, and popular-track discovery. Voice messages are transcribed through Whisper and handled as text; audio-based song recognition is not provided. The modular `music/` subsystem separates domain, ports, application workflows, provider infrastructure, Telegram presentation, and runtime composition. Search and download work use bounded queues, deadlines, cancellation, and provider fallback. Top-10 lookups use a bounded background worker pool with four workers, eight pending slots, and at most one pending lookup per user. YouTube bot-check/sign-in failures suppress YouTube choices for the current search session; a new search restores them. Artist parsing is best-effort, and cookie-based authentication or CAPTCHA bypass is intentionally unsupported.
+- **AI assistant:** conversational AI with long-term preferences and history, help with learning and programming, translation, writing.
+- **Music:** search and download audio, find lyrics, discover popular tracks, and process natural-language clues. The music package uses a compact three-step flow: local input gate and routing; parallel clue normalization/evidence discovery; canonical candidate validation, ranking, and Telegram delivery. Gemini is optional; Groq remains the fallback. Every delivered track is limited to 900 seconds.
+
 - **Multimedia:** photo and sticker analysis, speech recognition for Telegram voice messages.
 - **User tools:** interactive main menu, conversation history cleanup, and cancellation of music operations.
 - **Administration:** user registry, user profiles, moderation, API diagnostics, and access control.
 - **Operations:** request limits, persistent Groq quotas, SQLite caching, daily reports, Silent Chat, and a separate Control Manager.
 
-The music runtime has distinct ordinary audio-search, lyrics-led candidate-search, and direct-discovery paths. Their coordinators share provider infrastructure but have different inputs, identity checks, deadlines, and fallback rules. See [Music Architecture](docs/MUSIC_ARCHITECTURE.md) before consolidating or removing modules.
+Music search follows one shared three-step contract rather than separate legacy guess pipelines. See [Music Architecture](docs/MUSIC_ARCHITECTURE.md) for layer boundaries and behavioral guarantees.
 
 See the [Feature Catalog](docs/FEATURES.md) for supported scenarios, commands, and limitations.
 
@@ -94,16 +95,11 @@ The backup can be removed after the new environment is verified. Keep the existi
 
 ## Tests and Code Quality
 
-Run the checks in the new environment:
+The music test suite replaces approximately 2,400 brittle legacy tests with a compact behavioral file, tests/music/test_music_behavior.py, plus composition-root import smoke and architecture-boundary checks. The behavior tests cover public input, metadata, version, URL, and duration contracts; they avoid private helpers and internal timers.
 
-```powershell
-python -m ruff check .
-python -m mypy
-python -m compileall -q .
-python -m pytest -q
-```
+Add focused behavioral scenarios for real Telegram journeys incrementally: input routing, lyric lookup, provider degradation, candidate selection, direct URLs, duration limits, cancellation, and delivery. Do not claim a fixed 25–30-test suite already exists; do not add production compatibility code to satisfy removed internal tests.
 
-The CI workflow runs these static/type/compile checks and the full pytest suite on Python 3.11 for Linux and Windows. A local `pip check` verifies installed package metadata consistency; it does not replace runtime or regression tests.
+AI agents must not run pytest. The project owner runs the available focused tests locally and expands behavioral coverage as scenarios are implemented. Static checks may run in CI or by explicit maintainer request. Do not describe an unrun check as passing.
 
 ## Data and Logs
 

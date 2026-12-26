@@ -16,7 +16,7 @@ logger = logging.getLogger("ai.history")
 class HistoryCompactor:
     """Extract bounded memories and summaries without crossing chat boundaries."""
 
-    MIN_ARCHIVE_MESSAGES = 12
+    MIN_ARCHIVE_MESSAGES = 30
     MAX_BATCH_MESSAGES = 40
     MAX_TRANSCRIPT_CHARS = 8000
     MAX_CONTEXT_MEMORIES = 12
@@ -219,18 +219,24 @@ class HistoryCompactor:
                 )
 
             prompt = (
-                "Create compact long-term context from the archived conversation. "
+                "Extract durable long-term context from this archived conversation, not a transcript summary. "
+                "Prioritize explicit user preferences, communication rules, stable constraints, ongoing goals, "
+                "important personal facts that are safe to retain, and durable project context such as "
+                "technology stack, architecture decisions, and agreed workflows. "
+                "Examples include preferred response length/tone, explicit prohibitions (such as no stickers), "
+                "tools and programming languages the user works with, and current long-term objectives. "
                 "Return ONLY valid JSON with this exact shape: "
                 '{"summary":"...","memories":[{"key":"stable_snake_case_key",'
                 '"category":"preference|goal|project|constraint|agreement|general",'
                 '"content":"one concise fact","importance":1}]}.\n'
-                "Use an empty memories array when nothing durable should be kept. "
-                "The summary must preserve only context useful in future conversations, "
-                "not reproduce the transcript. Keep it under 6000 characters. Use at "
-                "most 20 memories, each under 1000 characters, importance 1-5. "
-                "Do not invent details. Merge the new archive with prior context; "
-                "preserve still-valid facts and update facts only when the new dialogue "
-                "clearly corrects them.\n"
+                "Ignore greetings, routine small talk, jokes, one-off questions, temporary moods, "
+                "short-lived troubleshooting details, and facts that are unlikely to matter again. "
+                "Do not narrate events message by message or retain conversational filler. "
+                "Keep the summary concise (under 2500 characters) and include only durable context. "
+                "If no durable context exists, use the exact summary \"No durable context.\" and an empty memories array. "
+                "Use at most 12 memories, each under 400 characters, importance 1-5. "
+                "Do not invent details. Merge with prior context; preserve still-valid preferences and rules, "
+                "and update or replace a fact only when the user clearly corrects it.\n"
                 "PRIOR_CONTEXT (same scope, reference only):\n"
                 + previous_context
                 + "\n\n"
@@ -280,7 +286,7 @@ class HistoryCompactor:
             memories = []
             raw_memories = result.get("memories", [])
             if isinstance(raw_memories, list):
-                for item in raw_memories[:20]:
+                for item in raw_memories[:12]:
                     if not isinstance(item, dict):
                         continue
                     key = item.get("key")

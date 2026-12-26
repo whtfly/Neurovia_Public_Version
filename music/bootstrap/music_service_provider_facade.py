@@ -169,12 +169,18 @@ class MusicServiceProviderFacade:
         expected: dict | None,
         max_results: int,
         cancel_event: threading.Event | None = None,
+        variant_query: str | None = None,
     ) -> list[dict]:
         """Compatibility facade for raw candidate enrichment and ranking."""
+        kwargs: dict[str, Any] = {
+            "expected": expected,
+            "max_results": max_results,
+            "cancel_event": cancel_event,
+        }
+        if variant_query is not None:
+            kwargs["variant_query"] = variant_query
         return self._candidate_ranking().rank_raw_candidates(
             raw_candidates,
             query,
-            expected=expected,
-            max_results=max_results,
-            cancel_event=cancel_event,
+            **kwargs,
         )

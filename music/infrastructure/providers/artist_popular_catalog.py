@@ -29,7 +29,7 @@ PARTIAL_CACHE_TTL_SECONDS = 15 * 60
 SPARSE_CACHE_TTL_SECONDS = 60
 MAX_CACHE_ENTRIES = 1000
 TRACK_LIMIT = 10
-ARTIST_CACHE_NAMESPACE = "artist-popular-v6"
+ARTIST_CACHE_NAMESPACE = "artist-popular-v7"
 YTMUSIC_REQUEST_TIMEOUT = (3.05, 10.0)
 
 
@@ -366,7 +366,11 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
                     rejected_version += 1
                     continue
                 artist = ArtistPopularTracksService._track_artist(item, artist_name)
-                key = (title.casefold(), artist.casefold())
+                duration = ArtistPopularTracksService._duration_seconds(item)
+                if duration is not None and duration > 900:
+                    rejected_invalid += 1
+                    continue
+                key = (normalize_text(title), normalize_text(artist))
                 if key in seen:
                     duplicates += 1
                     continue
@@ -375,9 +379,7 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
                     PopularArtistTrack(
                         title=title,
                         artist=artist,
-                        duration_seconds=ArtistPopularTracksService._duration_seconds(
-                            item
-                        ),
+                        duration_seconds=duration,
                     )
                 )
 
@@ -481,10 +483,13 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
             title = raw_title.strip()
             if not title or cls._is_alternative_version(title):
                 continue
+            duration = cls._duration_seconds(item)
+            if duration is not None and duration > 900:
+                continue
             artist = (raw_artist or expected_artist).strip()
             if not artist or not cls._artist_matches(expected_artist, artist):
                 continue
-            key = (title.casefold(), artist.casefold())
+            key = (normalize_text(title), normalize_text(artist))
             if key in seen:
                 continue
             seen.add(key)
@@ -707,12 +712,12 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
 
     def _fetch_itunes_tracks(
         self,
-        query: str,
+        canonical_artist: str,
         *,
         deadline: SearchDeadline | None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[PopularArtistTrack, ...]:
-        """Return strict artist-matched iTunes results within a 2.5s budget."""
+        """Return up to ten iTunes songs with an exact canonical artist credit."""
         catalog = self._itunes_catalog
         if catalog is None:
             return ()
@@ -720,7 +725,7 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
         lookup_deadline = (
             deadline.child(2.5) if deadline is not None else SearchDeadline.after(2.5)
         )
-        outcome = catalog.search(query, limit=25, deadline=lookup_deadline)
+        outcome = catalog.search(canonical_artist, limit=50, deadline=lookup_deadline)
         self._ensure_lookup_active(deadline, cancel_event)
         if outcome.status not in {ProviderStatus.OK, ProviderStatus.PARTIAL}:
             logger.warning(
@@ -732,24 +737,25 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
 
         tracks: list[PopularArtistTrack] = []
         seen: set[tuple[str, str]] = set()
+        expected_artist = canonical_artist.strip().casefold()
         for candidate in outcome.items:
-            if not self._artist_matches(query, candidate.artist):
+            candidate_artist = str(candidate.artist or "").strip()
+            if candidate_artist.casefold() != expected_artist:
                 continue
             if self._is_alternative_version(candidate.title):
                 continue
-            key = (normalize_text(candidate.title), normalize_text(candidate.artist))
+            duration = candidate.duration_seconds
+            if duration is not None and duration > 900:
+                continue
+            key = (normalize_text(candidate.title), normalize_text(candidate_artist))
             if key in seen:
                 continue
             seen.add(key)
             tracks.append(
                 PopularArtistTrack(
                     title=candidate.title,
-                    artist=candidate.artist,
-                    duration_seconds=(
-                        int(candidate.duration_seconds)
-                        if candidate.duration_seconds is not None
-                        else None
-                    ),
+                    artist=candidate_artist,
+                    duration_seconds=int(duration) if duration is not None else None,
                 )
             )
             if len(tracks) >= TRACK_LIMIT:
@@ -763,57 +769,23 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
         deadline: SearchDeadline | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PopularArtistResult:
-        """Prefer iTunes; use YouTube Music only when the fast catalog is sparse."""
+        """Prefer the artist's YouTube Music songs chart; use strict iTunes fallback."""
         self._ensure_lookup_active(deadline, cancel_event)
+        youtube_tracks: tuple[PopularArtistTrack, ...] = ()
+        canonical_artist = query
+        youtube_error: Exception | None = None
+        client = None
+        session = None
         try:
-            itunes_tracks = self._fetch_itunes_tracks(
-                query,
+            client, session = self._create_client(
                 deadline=deadline,
                 cancel_event=cancel_event,
             )
-        except SingleFlightCancelled:
-            raise
-        except SingleFlightTimeout as exc:
-            self._ensure_lookup_active(deadline, None)
-            itunes_tracks = ()
-            logger.warning(
-                "[MUSIC][ARTIST_POPULAR][ITUNES_TIMEOUT] query_len=%s error=%s",
-                len(query),
-                type(exc).__name__,
-            )
-        except Exception as exc:
-            itunes_tracks = ()
-            logger.warning(
-                "[MUSIC][ARTIST_POPULAR][ITUNES_FALLBACK] query_len=%s error_type=%s",
-                len(query),
-                type(exc).__name__,
-            )
-        if len(itunes_tracks) >= 5:
-            logger.info(
-                "[MUSIC][ARTIST_POPULAR][ITUNES_HIT] query_len=%s tracks=%s",
-                len(query),
-                len(itunes_tracks),
-            )
-            return PopularArtistResult(
-                artist=itunes_tracks[0].artist,
-                tracks=itunes_tracks[:TRACK_LIMIT],
-            )
-
-        client, session = self._create_client(
-            deadline=deadline,
-            cancel_event=cancel_event,
-        )
-        try:
             artists = client.search(query, filter="artists", limit=5)
             self._ensure_lookup_active(deadline, None)
-            if not artists:
-                raise ArtistPopularNotFound(
-                    f"Исполнитель не найден: {query}", reason="no_artist_candidates"
-                )
-
             candidates = [
                 item
-                for item in artists
+                for item in (artists or [])
                 if isinstance(item, dict) and str(item.get("browseId") or "").strip()
             ]
             if not candidates:
@@ -821,12 +793,8 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
                     f"Не найден исполнитель: {query}",
                     reason="no_artist_candidates",
                 )
-
             scored_candidates = [
-                (
-                    self._artist_match_score(query, self._artist_name(item)),
-                    item,
-                )
+                (self._artist_match_score(query, self._artist_name(item)), item)
                 for item in candidates
                 if self._artist_name(item)
             ]
@@ -844,8 +812,8 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
                     f"Не удалось подтвердить исполнителя: {query}",
                     reason="artist_mismatch",
                 )
-            artist_id = artist_item["browseId"]
-            artist_name = self._artist_name(artist_item)
+            artist_id = str(artist_item["browseId"])
+            canonical_artist = self._artist_name(artist_item) or query
 
             self._ensure_lookup_active(deadline, None)
             artist_info = client.get_artist(artist_id)
@@ -855,59 +823,32 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
                     "YouTube Music не вернул информацию об исполнителе.",
                     reason="empty_api_response",
                 )
-
-            profile_name = str(artist_info.get("name") or artist_name).strip()
+            profile_name = str(artist_info.get("name") or canonical_artist).strip()
             if not self._artist_matches(query, profile_name):
                 raise ArtistPopularNotFound(
                     f"YouTube Music вернул профиль другого исполнителя вместо «{query}».",
                     reason="artist_profile_mismatch",
                 )
-            artist_name = profile_name
-
-            tracks = self._extract_tracks(
+            canonical_artist = profile_name
+            youtube_tracks = self._extract_tracks(
                 client,
                 artist_info,
-                artist_name,
+                canonical_artist,
                 deadline=deadline,
                 session=session,
             )
             self._ensure_lookup_active(deadline, None)
-
-            if itunes_tracks:
-                combined = list(tracks)
-                seen = {
-                    (normalize_text(track.title), normalize_text(track.artist))
-                    for track in combined
-                }
-                for track in itunes_tracks:
-                    key = (normalize_text(track.title), normalize_text(track.artist))
-                    if key not in seen and len(combined) < TRACK_LIMIT:
-                        seen.add(key)
-                        combined.append(track)
-            else:
-                combined = list(tracks)
-            result = PopularArtistResult(
-                artist=artist_name,
-                tracks=tuple(combined[:TRACK_LIMIT]),
-            )
         except SingleFlightCancelled:
             raise
         except Exception as exc:
-            if itunes_tracks and not (
-                deadline is not None and deadline.expired(now=time.monotonic())
-            ):
-                logger.warning(
-                    "[MUSIC][ARTIST_POPULAR][ITUNES_PARTIAL_FALLBACK] "
-                    "query_len=%s tracks=%s error_type=%s",
-                    len(query),
-                    len(itunes_tracks),
-                    type(exc).__name__,
-                )
-                return PopularArtistResult(
-                    artist=itunes_tracks[0].artist,
-                    tracks=itunes_tracks,
-                )
-            raise
+            youtube_error = exc
+            logger.warning(
+                "[MUSIC][ARTIST_POPULAR][YTMUSIC_FALLBACK] query_len=%s "
+                "error_type=%s reason=%s",
+                len(query),
+                type(exc).__name__,
+                getattr(exc, "reason", "provider_error"),
+            )
         finally:
             if session is not None:
                 try:
@@ -917,7 +858,69 @@ class ArtistPopularTracksService(ArtistPopularCatalog):
                         "Не удалось закрыть HTTP-сессию YouTube Music.",
                         exc_info=True,
                     )
-        return result
+
+        if len(youtube_tracks) >= 5:
+            logger.info(
+                "[MUSIC][ARTIST_POPULAR][YTMUSIC_HIT] query_len=%s tracks=%s",
+                len(query),
+                len(youtube_tracks),
+            )
+            return PopularArtistResult(
+                artist=canonical_artist,
+                tracks=youtube_tracks[:TRACK_LIMIT],
+            )
+
+        self._ensure_lookup_active(deadline, cancel_event)
+        try:
+            itunes_tracks = self._fetch_itunes_tracks(
+                canonical_artist,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+        except SingleFlightCancelled:
+            raise
+        except SingleFlightTimeout:
+            if youtube_tracks:
+                itunes_tracks = ()
+            else:
+                raise
+        except Exception as exc:
+            logger.warning(
+                "[MUSIC][ARTIST_POPULAR][ITUNES_FALLBACK] query_len=%s error_type=%s",
+                len(canonical_artist),
+                type(exc).__name__,
+            )
+            itunes_tracks = ()
+
+        combined = list(youtube_tracks)
+        seen = {
+            (normalize_text(track.title), normalize_text(track.artist))
+            for track in combined
+        }
+        for track in itunes_tracks:
+            key = (normalize_text(track.title), normalize_text(track.artist))
+            if key not in seen and len(combined) < TRACK_LIMIT:
+                seen.add(key)
+                combined.append(track)
+        if combined:
+            logger.info(
+                "[MUSIC][ARTIST_POPULAR][FALLBACK_RESULT] query_len=%s "
+                "ytmusic=%s itunes=%s selected=%s",
+                len(query),
+                len(youtube_tracks),
+                len(itunes_tracks),
+                len(combined),
+            )
+            return PopularArtistResult(
+                artist=canonical_artist,
+                tracks=tuple(combined[:TRACK_LIMIT]),
+            )
+        if youtube_error is not None:
+            raise youtube_error
+        raise ArtistPopularNotFound(
+            f"Не удалось получить популярные треки исполнителя «{canonical_artist}».",
+            reason="empty_api_response",
+        )
 
     def clear_cache(self, query: str | None = None) -> None:
         """Compatibility hook; persisted cache cleanup is owned by SQLite maintenance."""

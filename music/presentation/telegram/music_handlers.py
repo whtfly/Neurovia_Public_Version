@@ -1,9 +1,11 @@
 """Telegram music search, session management, and lyrics UI handlers."""
 
+import inspect
 import logging
 import threading
 import time
 from collections.abc import Callable
+from difflib import SequenceMatcher
 from typing import Any
 
 from telebot import types
@@ -28,14 +30,23 @@ from music.application.search_intent import (
     clean_music_clue,
     extract_artist_search_query,
     format_music_clues_context,
-    is_artist_hint,
+    is_gibberish_or_spam_input,
+    is_keyboard_spam_input,
     is_music_feedback_only,
-    is_music_refinement,
-    is_music_status_question,
-    is_short_music_clue,
+    is_artist_hint,
 )
+from music.domain.direct_music_url import parse_direct_music_url
 from music.domain.identity import _normalise_track_identity
-from music.domain.text_normalization import normalize_match_text
+from music.domain.metadata_sanitizer import (
+    clean_artist_name,
+    sanitize_track_metadata,
+    split_collaborator_artists,
+)
+from music.domain.text_normalization import (
+    normalize_match_text,
+    transliterate_phonetic_ru_en,
+    transliterate_words,
+)
 from music.ports.pending_music_state import PendingMusicState
 from music.presentation.telegram.lyrics_ui import split_lyrics_pages
 from music.presentation.telegram.music_cancellation import MusicCancellationWorkflow
@@ -55,10 +66,10 @@ from music.presentation.telegram.music_helpers import (
     _build_music_variant_query,
     _detect_session_music_variant,
     _filter_unavailable_audio_results,
-    _is_explicit_music_rejection,
     _looks_like_non_music_request,
     _music_match_marker,
-    _should_ignore_long_audio_refinement,
+    _is_explicit_music_rejection,
+    _should_ignore_long_audio_refinement,  # noqa: F401 - legacy public helper
 )
 from music.presentation.telegram.music_interaction_workflow_builder import (
     build_music_interaction_workflows,
@@ -83,6 +94,68 @@ from presentation.telegram_delivery import safe_answer_callback_query
 from prompts.content import MUSIC_PROMPTS
 
 logger = logging.getLogger("music.search")
+
+
+def resolve_audio_lyrics_artist_hint(
+    audio_track: dict,
+    session: MusicSearchSession,
+    title: str,
+) -> str | None:
+    """Use trustworthy uploader or the originating one-word query as artist context."""
+    uploader = clean_artist_name(
+        audio_track.get("uploader")
+        or audio_track.get("creator")
+        or audio_track.get("channel")
+    )
+    normalized_title = normalize_match_text(title)
+    if uploader and normalize_match_text(uploader) != normalized_title:
+        return uploader
+
+    clues = getattr(session, "clues", None)
+    query = str(clues[-1] if isinstance(clues, list) and clues else "").strip()
+    if (
+        query
+        and len(query) <= 25
+        and len(query.split()) == 1
+        and not any(separator in query for separator in ("-", "—", "–"))
+        and normalize_match_text(query) != normalized_title
+    ):
+        return query
+    return None
+
+
+def _artist_identity_keys(value: object) -> set[str]:
+    """Build comparable collaborator keys across Latin/Cyrillic spellings."""
+    keys: set[str] = set()
+    for artist in split_collaborator_artists(value):
+        normalized = normalize_match_text(artist)
+        if not normalized:
+            continue
+        keys.add(normalized)
+        phonetic = transliterate_phonetic_ru_en(artist)
+        latin = transliterate_words(artist)
+        keys.add(normalize_match_text(phonetic))
+        keys.add(normalize_match_text(latin))
+        keys.add(normalize_match_text(transliterate_words(phonetic)))
+        keys.add(normalize_match_text(transliterate_phonetic_ru_en(latin)))
+    compact_keys = {key.replace(" ", "") for key in keys if key}
+    return {key for key in keys.union(compact_keys) if key}
+
+
+def _artists_compatible(expected_artist: object, actual_artist: object) -> bool:
+    """Match artists when at least one normalized collaborator is shared."""
+    expected = _artist_identity_keys(expected_artist)
+    actual = _artist_identity_keys(actual_artist)
+    if expected.intersection(actual):
+        return True
+    return any(
+        SequenceMatcher(None, left, right).ratio() >= 0.88
+        for left in expected
+        for right in actual
+        if len(left) >= 5 and len(right) >= 5
+    )
+
+
 mode_logger = logging.getLogger("music.mode")
 user_logger = logging.getLogger("neurovia.user")
 
@@ -90,6 +163,26 @@ user_logger = logging.getLogger("neurovia.user")
 def _build_music_reject_markup(session: MusicSearchSession):
     """Build the reject keyboard at the outer Telegram integration boundary."""
     return _build_music_reject_markup_with_types(session, types)
+
+
+def _route_music_refinement(
+    handler: Callable[..., bool],
+    *args,
+    admission_context=None,
+    **kwargs,
+) -> bool | tuple[bool, bool]:
+    """Let ordinary messages fall through after refinement declines the clue."""
+    handled = handler(
+        *args,
+        admission_context=admission_context,
+        **kwargs,
+    )
+    if not handled:
+        return False
+    return True, bool(
+        admission_context is not None
+        and admission_context.transferred_to_background
+    )
 
 
 SESSION_TTL_SECONDS = 30 * 60
@@ -392,6 +485,7 @@ def register_music_handlers(
         parse_mode: str | None = None,
         track_results: bool = False,
         track_status: bool = False,
+        track_message: bool = True,
     ):
         return music_result_presenter.send_session_message(
             chat_id,
@@ -401,6 +495,7 @@ def register_music_handlers(
             parse_mode=parse_mode,
             track_results=track_results,
             track_status=track_status,
+            track_message=track_message,
         )
 
     def send_audio_results(
@@ -425,6 +520,8 @@ def register_music_handlers(
         query: str,
     ) -> None:
         music_lyrics_search_workflow.run_lyrics_search(chat_id, session, query)
+
+    activate_awaiting_clue_callback = None
 
     (
         music_audio_search_workflow,
@@ -459,6 +556,11 @@ def register_music_handlers(
         user_logger=user_logger,
         awaiting_clue_ttl_seconds=AWAITING_CLUE_TTL_SECONDS,
         defer_until_after_handler=defer_until_after_handler,
+        activate_awaiting_clue=lambda chat_id, session, **kwargs: (
+            activate_awaiting_clue_callback(chat_id, session, **kwargs)
+            if callable(activate_awaiting_clue_callback)
+            else None
+        ),
     )
 
     def search_audio(
@@ -483,25 +585,43 @@ def register_music_handlers(
         audio_track: dict,
     ) -> bool:
         """Resolve lyrics for a selected audio result without replacing its list."""
-        artist = str(audio_track.get("artist") or "").strip()
-        title = str(
-            audio_track.get("title")
+        raw_artist = str(
+            audio_track.get("canonical_artist")
+            or audio_track.get("display_artist")
+            or audio_track.get("artist")
+            or ""
+        ).strip()
+        raw_title = str(
+            audio_track.get("canonical_title")
+            or audio_track.get("display_title")
+            or audio_track.get("title")
             or audio_track.get("filename")
             or audio_track.get("file_name")
             or ""
         ).strip()
-        if not title:
+        if not raw_title:
             return False
-        if not artist:
-            title = title.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        has_canonical_title = bool(str(audio_track.get("canonical_title") or "").strip())
+        if not raw_artist and not has_canonical_title:
+            raw_title = raw_title.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
             for extension in (".mp3", ".m4a", ".ogg", ".wav", ".flac"):
-                if title.casefold().endswith(extension):
-                    title = title[: -len(extension)].strip()
+                if raw_title.casefold().endswith(extension):
+                    raw_title = raw_title[: -len(extension)].strip()
                     break
+        metadata = sanitize_track_metadata(
+            raw_title,
+            raw_artist,
+            preserve_parsed_artist=not has_canonical_title,
+        )
+        title = metadata.canonical_title
+        artist = metadata.canonical_artist or ""
+        if not artist:
+            artist = resolve_audio_lyrics_artist_hint(audio_track, session, title) or ""
         find_record = getattr(lyrics_service, "find_lyrics_record", None)
         if not callable(find_record):
             return False
 
+        previous_phase = None
         with session.ui_lock:
             if (
                 not is_current(chat_id, session)
@@ -513,20 +633,44 @@ def register_music_handlers(
                 selected = session.candidates[0] if session.candidates else None
                 if not isinstance(selected, dict):
                     return False
-                selected_artist = str(selected.get("artist") or "").strip()
-                selected_title = str(selected.get("title") or "").strip()
-                if artist:
+                selected_artist = str(
+                    selected.get("canonical_artist")
+                    or selected.get("artist")
+                    or ""
+                ).strip()
+                selected_title = str(
+                    selected.get("canonical_title")
+                    or selected.get("title")
+                    or ""
+                ).strip()
+                has_selected_canonical = bool(
+                    str(selected.get("canonical_title") or "").strip()
+                )
+                if raw_artist:
                     selected_matches = (
-                        _normalise_track_identity(selected_artist, selected_title)
-                        == _normalise_track_identity(artist, title)
+                        normalize_match_text(
+                            sanitize_track_metadata(
+                                selected_title,
+                                selected_artist,
+                                preserve_parsed_artist=not has_selected_canonical,
+                            ).canonical_title
+                        )
+                        == normalize_match_text(metadata.canonical_title)
+                        and _artists_compatible(raw_artist, selected_artist)
                     )
                 else:
+                    selected_metadata = sanitize_track_metadata(
+                        selected_title,
+                        selected_artist,
+                        preserve_parsed_artist=not has_selected_canonical,
+                    )
                     selected_matches = (
-                        normalize_match_text(selected_title)
+                        normalize_match_text(selected_metadata.canonical_title)
                         == normalize_match_text(title)
                     )
                 if not selected_matches:
                     return False
+            previous_phase = session.phase
             session.phase = "lyrics_search"
 
         scope_key = session_key(chat_id, actor_id)
@@ -541,11 +685,60 @@ def register_music_handlers(
                     or session.phase != "lyrics_search"
                 ):
                     return
-                record = find_record(
-                    query,
-                    cancel_event=session.cancel_event,
-                    require_lyrics=True,
+                try:
+                    find_parameters = inspect.signature(find_record).parameters
+                except (TypeError, ValueError):
+                    find_parameters = {}
+                accepts_find_kwargs = any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in find_parameters.values()
                 )
+                find_kwargs = {
+                    "cancel_event": session.cancel_event,
+                    "require_lyrics": True,
+                }
+                if "track_name" in find_parameters or accepts_find_kwargs:
+                    find_kwargs["track_name"] = title
+                if "artist_name" in find_parameters or accepts_find_kwargs:
+                    find_kwargs["artist_name"] = artist or None
+
+                def matches_selected_track(candidate) -> bool:
+                    if not isinstance(candidate, dict):
+                        return False
+                    candidate_artist = str(candidate.get("artistName") or "").strip()
+                    candidate_title = str(candidate.get("trackName") or "").strip()
+                    candidate_metadata = sanitize_track_metadata(
+                        candidate_title,
+                        candidate_artist,
+                        preserve_parsed_artist=False,
+                    )
+                    return (
+                        normalize_match_text(candidate_metadata.canonical_title)
+                        == normalize_match_text(metadata.canonical_title)
+                        and (
+                            not artist
+                            or _artists_compatible(artist, candidate_artist)
+                        )
+                    )
+
+                record = find_record(query, **find_kwargs)
+                if (
+                    not matches_selected_track(record)
+                    and not session.cancel_event.is_set()
+                    and (
+                        title != title.replace("ё", "е").replace("Ё", "Е")
+                        or artist != artist.replace("ё", "е").replace("Ё", "Е")
+                    )
+                ):
+                    fallback_title = title.replace("ё", "е").replace("Ё", "Е")
+                    fallback_artist = artist.replace("ё", "е").replace("Ё", "Е")
+                    fallback_query = f"{fallback_artist} {fallback_title}".strip()
+                    fallback_kwargs = dict(find_kwargs)
+                    if "track_name" in fallback_kwargs:
+                        fallback_kwargs["track_name"] = fallback_title
+                    if "artist_name" in fallback_kwargs:
+                        fallback_kwargs["artist_name"] = fallback_artist or None
+                    record = find_record(fallback_query, **fallback_kwargs)
                 if (
                     not is_current(chat_id, session)
                     or session.cancel_event.is_set()
@@ -555,14 +748,17 @@ def register_music_handlers(
                 if isinstance(record, dict):
                     record_artist = str(record.get("artistName") or "").strip()
                     record_title = str(record.get("trackName") or "").strip()
+                    record_metadata = sanitize_track_metadata(
+                        record_title,
+                        record_artist,
+                        preserve_parsed_artist=False,
+                    )
                     title_matches = (
-                        normalize_match_text(record_title)
-                        == normalize_match_text(title)
+                        normalize_match_text(record_metadata.canonical_title)
+                        == normalize_match_text(metadata.canonical_title)
                     )
                     artist_matches = (
-                        not artist
-                        or _normalise_track_identity(record_artist, record_title)
-                        == _normalise_track_identity(artist, title)
+                        not artist or _artists_compatible(artist, record_artist)
                     )
                     plain_lyrics = getattr(lyrics_service, "_plain_lyrics", None)
                     lyrics_available = (
@@ -576,11 +772,12 @@ def register_music_handlers(
                             ).strip()
                         )
                     )
+                    record_id = str(record.get("id") or "").strip()
                     if (
                         title_matches
                         and artist_matches
                         and lyrics_available
-                        and str(record.get("id") or "").strip()
+                        and record_id
                     ):
                         if deliver_lyrics_record(
                             chat_id,
@@ -590,6 +787,17 @@ def register_music_handlers(
                             record,
                             "lyrics",
                         ):
+                            with session.ui_lock:
+                                if (
+                                    previous_phase == "audio_candidates"
+                                    and session.audio_results
+                                    and (
+                                        not session.candidates
+                                        or str(session.candidates[0].get("id") or "")
+                                        != record_id
+                                    )
+                                ):
+                                    session.phase = previous_phase
                             return
                 with session.ui_lock:
                     if (
@@ -598,7 +806,7 @@ def register_music_handlers(
                         or session.phase != "lyrics_search"
                     ):
                         return
-                    session.phase = "audio_candidates"
+                    session.phase = previous_phase
                 send_session_message(
                     chat_id,
                     session,
@@ -620,7 +828,7 @@ def register_music_handlers(
                         and not session.cancel_event.is_set()
                         and session.phase == "lyrics_search"
                     ):
-                        session.phase = "audio_candidates"
+                        session.phase = previous_phase
                         send_session_message(
                             chat_id,
                             session,
@@ -642,6 +850,13 @@ def register_music_handlers(
                     session.session_id,
                     exc_info=True,
                 )
+            finally:
+                with session.ui_lock:
+                    if (
+                        is_current(chat_id, session)
+                        and session.phase == "lyrics_search"
+                    ):
+                        session.phase = previous_phase
 
         started = start_music_worker(
             worker,
@@ -652,7 +867,7 @@ def register_music_handlers(
         if not started:
             with session.ui_lock:
                 if session.phase == "lyrics_search":
-                    session.phase = "audio_candidates"
+                    session.phase = previous_phase
             send_session_message(
                 chat_id,
                 session,
@@ -667,7 +882,7 @@ def register_music_handlers(
         scope_key: tuple[int, int],
         session: MusicSearchSession,
         record: dict,
-        mode: str,
+        mode: str = "lyrics",
         *,
         message_id: int | None = None,
     ) -> bool:
@@ -677,7 +892,6 @@ def register_music_handlers(
             scope_key,
             session,
             record,
-            mode,
             message_id=message_id,
         )
 
@@ -761,7 +975,29 @@ def register_music_handlers(
         normalise_track_identity=_normalise_track_identity,
     )
     remember_rejected_candidate = music_session_feedback.remember_rejected_candidate
-    activate_awaiting_clue = music_session_feedback.activate_awaiting_clue
+
+    def activate_awaiting_clue(chat_id, session, *, send_prompt=True):
+        """Open both the session deadline and its owner-scoped one-shot clue mode."""
+        owner_id = session.owner_id
+        if isinstance(owner_id, int) and not isinstance(owner_id, bool) and owner_id > 0:
+            pending_key = session_key(chat_id, owner_id)
+            if hasattr(music_pending, "set"):
+                music_pending.set(
+                    pending_key,
+                    "clue",
+                    ttl_seconds=AWAITING_CLUE_TTL_SECONDS,
+                    sliding=False,
+                    metadata={"target_session_id": session.session_id},
+                )
+            else:
+                music_pending[pending_key] = "clue"
+        music_session_feedback.activate_awaiting_clue(
+            chat_id,
+            session,
+            send_prompt=send_prompt,
+        )
+
+    activate_awaiting_clue_callback = activate_awaiting_clue
 
     (
         music_refinement_workflow,
@@ -772,6 +1008,7 @@ def register_music_handlers(
         bot=bot,
         music_service=music_service,
         ai_service=ai_service,
+        lyrics_service=lyrics_service,
         sessions=sessions,
         sessions_lock=sessions_lock,
         session_store=music_session_manager.store,
@@ -808,28 +1045,23 @@ def register_music_handlers(
         user_logger=user_logger,
         show_music_screen=show_music_screen,
         music_menu_markup=music_menu_markup,
-        should_ignore_long_audio_refinement=_should_ignore_long_audio_refinement,
-        detect_session_music_variant=_detect_session_music_variant,
         create_session=create_session,
         clear_session_guard=clear_session_guard,
-        search_audio=search_audio,
-        is_explicit_music_rejection=_is_explicit_music_rejection,
-        is_music_feedback_only=is_music_feedback_only,
-        remember_rejected_candidate=remember_rejected_candidate,
-        activate_awaiting_clue=activate_awaiting_clue,
-        extract_artist_search_query=extract_artist_search_query,
         system_reply_buttons=SYSTEM_REPLY_BUTTONS,
         looks_like_non_music_request=_looks_like_non_music_request,
-        is_artist_hint=is_artist_hint,
-        is_music_status_question=is_music_status_question,
-        is_short_music_clue=is_short_music_clue,
-        is_music_refinement=is_music_refinement,
         clean_music_clue=clean_music_clue,
         release_unowned_session_guard=release_unowned_session_guard,
         run_explicit_lyrics_search=run_explicit_lyrics_search,
         run_lyrics_search=run_lyrics_search,
-        build_music_variant_query=_build_music_variant_query,
         logger=logger,
+        remember_rejected_candidate=remember_rejected_candidate,
+        activate_awaiting_clue=activate_awaiting_clue,
+        search_audio=search_audio,
+        is_explicit_music_rejection=_is_explicit_music_rejection,
+        detect_session_music_variant=_detect_session_music_variant,
+        build_music_variant_query=_build_music_variant_query,
+        extract_artist_search_query=extract_artist_search_query,
+        is_artist_hint=is_artist_hint,
     )
 
     def handle_music_refinement(
@@ -837,9 +1069,19 @@ def register_music_handlers(
         user_text: str,
         actor_id: int | None = None,
         on_admitted: Callable[[], None] | None = None,
+        *,
+        target_session_id: int | None = None,
+        admission_context=None,
+        guard_checked: bool = False,
     ) -> bool:
         return music_refinement_workflow.handle_music_refinement(
-            chat_id, user_text, actor_id=actor_id, on_admitted=on_admitted
+            chat_id,
+            user_text,
+            actor_id=actor_id,
+            on_admitted=on_admitted,
+            target_session_id=target_session_id,
+            admission_context=admission_context,
+            guard_checked=guard_checked,
         )
 
     def should_receive_user_lyrics(message) -> bool:
@@ -942,7 +1184,105 @@ def register_music_handlers(
         build_main_keyboard=build_main_keyboard,
     )
 
-    return execute_music_search, handle_music_refinement, cancel_music_search
+    def route_media_input(message, user_text, mode_state, admission_context=None, on_admitted=None):
+        """Route recognized media text through the exact active FSM generation."""
+        actor_id = get_message_actor_id(message)
+        chat = getattr(message, "chat", None)
+        if (
+            chat is None
+            or not isinstance(actor_id, int)
+            or isinstance(actor_id, bool)
+            or actor_id <= 0
+            or mode_state is None
+            or mode_state.mode not in {"search", "clue", "lyrics"}
+        ):
+            return False
 
+        if (
+            is_gibberish_or_spam_input(user_text)
+            and parse_direct_music_url(user_text) is None
+        ):
+            bot.send_message(
+                chat.id,
+                "Напиши название трека или имя исполнителя буквами.",
+            )
+            return True, False
+
+        scope_key = session_key(chat.id, actor_id)
+        current_mode = music_pending.peek_state(scope_key)
+        if (
+            current_mode is None
+            or current_mode.session_id != mode_state.session_id
+        ):
+            return True, False
+
+        if is_keyboard_spam_input(user_text):
+            claimed_state = music_pending.consume_state(
+                scope_key,
+                expected_session_id=mode_state.session_id,
+            )
+            if claimed_state is None:
+                return False
+            execute_music_search(
+                chat.id,
+                user_text,
+                actor_id=actor_id,
+                guard_checked=admission_context is not None,
+                on_admitted=on_admitted,
+                admission_context=admission_context,
+            )
+            return True, bool(
+                admission_context is not None
+                and admission_context.transferred_to_background
+            )
+
+        if mode_state.mode == "lyrics":
+            import copy
+
+            routed_message = copy.copy(message)
+            routed_message.text = user_text
+            music_lyrics_input_workflow.receive(
+                routed_message,
+                expected_session_id=mode_state.session_id,
+            )
+            return True, False
+
+        claimed_state = music_pending.consume_state(
+            scope_key,
+            expected_session_id=mode_state.session_id,
+        )
+        if claimed_state is None:
+            return False
+
+        if claimed_state.mode == "search":
+            execute_music_search(
+                chat.id,
+                user_text,
+                actor_id=actor_id,
+                guard_checked=admission_context is not None,
+                on_admitted=on_admitted,
+                admission_context=admission_context,
+            )
+            return True, bool(
+                admission_context is not None
+                and admission_context.transferred_to_background
+            )
+
+        if claimed_state.mode == "clue":
+            target_session_id = claimed_state.metadata.get("target_session_id")
+            return _route_music_refinement(
+                handle_music_refinement,
+                chat.id,
+                user_text,
+                actor_id=actor_id,
+                target_session_id=target_session_id,
+                admission_context=admission_context,
+                guard_checked=admission_context is not None,
+                on_admitted=on_admitted,
+            )
+
+    execute_music_search.route_media_input = route_media_input
+
+    return execute_music_search, handle_music_refinement, cancel_music_search
 
 # Preserve the public callable's historical module identity.

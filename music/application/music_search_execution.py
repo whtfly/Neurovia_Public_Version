@@ -7,6 +7,8 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, CancelledError
 
+from music.domain.results.provider_outcome import ProviderOutcome
+
 
 logger = logging.getLogger("music.provider")
 
@@ -63,20 +65,25 @@ class ProviderExecution:
         """Return a normalized outcome, preserving cancellation and late timeout."""
         self._completion_events[future].wait()
         if future.cancelled():
+            completed_at = self._completion_times[future]
+            completion_deadline = self._completion_deadlines.get(
+                future, self._total_search_deadline
+            )
+            if completed_at >= completion_deadline:
+                return self._dependencies.provider_outcome(
+                    provider=provider,
+                    status=self._dependencies.provider_status.TIMEOUT,
+                    error_type="ProviderTimeout",
+                    retryable=True,
+                )
             return self._dependencies.provider_outcome(
                 provider=provider,
                 status=self._dependencies.provider_status.CANCELLED,
                 error_type="ProviderFutureCancelled",
             )
-        if self._completion_times[future] > self._completion_deadlines.get(
+        completed_late = self._completion_times[future] > self._completion_deadlines.get(
             future, self._total_search_deadline
-        ):
-            return self._dependencies.provider_outcome(
-                provider=provider,
-                status=self._dependencies.provider_status.TIMEOUT,
-                error_type="ProviderTimeout",
-                retryable=True,
-            )
+        )
         try:
             value = future.result()
         except CancelledError:
@@ -85,7 +92,31 @@ class ProviderExecution:
                 status=self._dependencies.provider_status.CANCELLED,
                 error_type="ProviderFutureCancelled",
             )
-        return self._dependencies.coerce_provider_outcome(provider, value)
+        except Exception as exc:
+            return self._dependencies.provider_outcome(
+                provider=provider,
+                status=self._dependencies.provider_status.ERROR,
+                error_type=type(exc).__name__,
+                retryable=True,
+            )
+        outcome = self._dependencies.coerce_provider_outcome(provider, value)
+        if completed_late:
+            if outcome.items:
+                return ProviderOutcome.partial(
+                    provider,
+                    outcome.items,
+                    error_type=outcome.error_type or "ProviderTimeout",
+                    retryable=True,
+                    duration_ms=outcome.duration_ms,
+                    metadata=outcome.metadata,
+                )
+            return self._dependencies.provider_outcome(
+                provider=provider,
+                status=self._dependencies.provider_status.TIMEOUT,
+                error_type="ProviderTimeout",
+                retryable=True,
+            )
+        return outcome
 
     def wait_for_primary_providers(
         self,
@@ -134,6 +165,37 @@ class ProviderExecution:
 
         return done, False
 
+    def wait_for_provider_wave(self, futures_by_provider, deadlines):
+        """Wait each provider only through its own deadline within a shared wave."""
+        pending = dict(futures_by_provider)
+        completed_futures = set()
+        while pending:
+            if self._cancel_event.is_set():
+                for future in pending.values():
+                    future.cancel()
+                break
+
+            next_deadline = min(
+                deadlines[provider].expires_at for provider in pending
+            )
+            completed, _still_pending = self.wait_for_providers(
+                pending.values(),
+                max(0.0, next_deadline - time.monotonic()),
+                first_completed=True,
+            )
+            completed_futures.update(completed)
+
+            now = time.monotonic()
+            for provider, future in tuple(pending.items()):
+                if future in completed or future.done():
+                    completed_futures.add(future)
+                    pending.pop(provider)
+                elif deadlines[provider].expired(now=now):
+                    future.cancel()
+                    pending.pop(provider)
+
+        return completed_futures, set(pending.values())
+
     def wait_for_providers(self, futures, timeout, *, first_completed=False):
         """Wait for provider futures, polling external cancellation when needed."""
         pending_futures = set(futures)
@@ -158,6 +220,6 @@ class ProviderExecution:
                 pending_futures, **kwargs
             )
             completed_futures.update(completed)
-            if not completed or (first_completed and completed):
+            if first_completed and completed:
                 break
         return completed_futures, pending_futures

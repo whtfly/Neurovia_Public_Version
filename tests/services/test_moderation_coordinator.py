@@ -838,8 +838,6 @@ def test_action_classifier_uses_the_approved_command_and_menu_limits():
         "Возможности": ("help", 3),
         "Что я умею": ("help", 3),
         "Очистить историю": ("reset", 3),
-        "Пошутить": ("random_joke", 8),
-        "Случайная шутка": ("random_joke", 8),
         "Поиск музыки": None,
         "Музыка": None,
         "Музыка 🎵": None,
@@ -866,7 +864,6 @@ def test_action_classifier_uses_the_approved_command_and_menu_limits():
     assert ModerationCoordinator._action_warning_threshold("music_action") == 4
     assert ModerationCoordinator._action_warning_threshold("reset") == 2
     assert ModerationCoordinator._action_warning_threshold("cancel") == 4
-    assert ModerationCoordinator._action_warning_threshold("random_joke") == 5
 
 
 def test_text_category_is_deferred_until_handler_classifies_the_message(
@@ -992,8 +989,6 @@ def test_current_reply_keyboard_labels_are_classified_as_limited_actions():
     expected = {
         "Возможности": ("help", 3),
         "Что я умею": ("help", 3),
-        "Пошутить": ("random_joke", 8),
-        "Случайная шутка": ("random_joke", 8),
         "Очистить историю": ("reset", 3),
         "Топ треков": ("music_action", 8),
     }

@@ -4,10 +4,52 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
+import re
 import time
 from collections.abc import Callable
 
 from music.presentation.telegram.session import MusicSearchSession
+
+
+_DIRECT_URL_UNAVAILABLE_MESSAGE = (
+    "Не удалось проверить ссылку YouTube / SoundCloud. Попробуй другую ссылку."
+)
+_LONG_DIRECT_MEDIA_MESSAGE = (
+    "Ролик слишком длинный (больше 15 минут) или это плейлист — пришли ссылку на конкретный трек"
+)
+
+
+_MIX_QUERY_PATTERN = re.compile(
+    r"(?<!\w)(?:mix(?:es)?|set|"
+    r"микс(?:ы|а|ов)?|сет(?:ы|а|ов)?|сборник(?:и|а|ов)?)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def _allows_long_duration(query: str) -> bool:
+    """Return whether the user's request explicitly asks for a mix or set."""
+    return bool(_MIX_QUERY_PATTERN.search(str(query or "")))
+
+
+def _direct_track_metadata_rejection(metadata: object) -> str | None:
+    """Reject playlist/long/incomplete metadata before presenting a direct result."""
+    if not isinstance(metadata, dict):
+        return _DIRECT_URL_UNAVAILABLE_MESSAGE
+    if metadata.get("is_playlist"):
+        return _LONG_DIRECT_MEDIA_MESSAGE
+    duration = metadata.get("duration")
+    if (
+        not isinstance(duration, (int, float))
+        or isinstance(duration, bool)
+        or not math.isfinite(duration)
+        or duration <= 0
+        or duration > 900
+    ):
+        return _LONG_DIRECT_MEDIA_MESSAGE
+    if not metadata.get("title"):
+        return _DIRECT_URL_UNAVAILABLE_MESSAGE
+    return None
 
 
 class MusicAudioSearchWorkflow:
@@ -30,6 +72,7 @@ class MusicAudioSearchWorkflow:
         awaiting_clue_ttl_seconds: float,
         logger: logging.Logger,
         user_logger: logging.Logger,
+        activate_awaiting_clue: Callable[..., None] | None = None,
     ) -> None:
         self._music_service = music_service
         self._is_current = is_current
@@ -45,6 +88,42 @@ class MusicAudioSearchWorkflow:
         self._awaiting_clue_ttl_seconds = awaiting_clue_ttl_seconds
         self._logger = logger
         self._user_logger = user_logger
+        self._activate_awaiting_clue = (
+            activate_awaiting_clue if callable(activate_awaiting_clue) else None
+        )
+
+    @staticmethod
+    def _has_valid_owner(session: MusicSearchSession) -> bool:
+        """Return whether the session belongs to an identifiable Telegram user."""
+        owner_id = session.owner_id
+        return (
+            isinstance(owner_id, int)
+            and not isinstance(owner_id, bool)
+            and owner_id > 0
+        )
+
+    def _enable_awaiting_clue(
+        self,
+        chat_id: int,
+        session: MusicSearchSession,
+        *,
+        send_prompt: bool = False,
+    ) -> None:
+        """Transition to awaiting_clue and synchronize music_pending when possible."""
+        if not self._has_valid_owner(session):
+            session.phase = "completed"
+            session.awaiting_clue_expires_at = None
+            return
+        session.phase = "awaiting_clue"
+        session.awaiting_clue_expires_at = (
+            time.monotonic() + self._awaiting_clue_ttl_seconds
+        )
+        if self._activate_awaiting_clue is not None:
+            self._activate_awaiting_clue(
+                chat_id,
+                session,
+                send_prompt=send_prompt,
+            )
 
     def _record_search_metric(
         self,
@@ -98,6 +177,9 @@ class MusicAudioSearchWorkflow:
     ) -> None:
         """Search YouTube and SoundCloud without losing the active session."""
         session.phase = "audio_search"
+        session.allow_long_duration = False
+        lyric_query = bool(lyric_query or session.lyric_query)
+        session.lyric_query = lyric_query
         expected_context = expected
         self._set_session_id(session.session_id)
         self._logger.info(
@@ -126,6 +208,7 @@ class MusicAudioSearchWorkflow:
                         call_kwargs[key] = value
                 return method(*args, **call_kwargs)
 
+            direct_url_error = None
             try:
                 if (
                     not self._is_current(chat_id, session)
@@ -152,7 +235,7 @@ class MusicAudioSearchWorkflow:
                             self._send_session_message(
                                 chat_id,
                                 session,
-                                "Проверяю дополнительные варианты аудиозаписи. Это может занять немного больше времени.",
+                                "Ищу подходящие аудиоверсии…",
                                 track_status=True,
                             )
                         except Exception:
@@ -167,7 +250,58 @@ class MusicAudioSearchWorkflow:
                             )
 
                 used_parallel_fallback = False
-                if song_candidates:
+                direct_url_candidate = next(
+                    (
+                        candidate for candidate in song_candidates or ()
+                        if isinstance(candidate, dict)
+                        and candidate.get("_direct_url") is True
+                    ),
+                    None,
+                )
+                if direct_url_candidate is not None:
+                    used_parallel_fallback = True
+                    extractor = getattr(
+                        self._music_service, "resolve_direct_track_url", None
+                    )
+                    if not callable(extractor):
+                        direct_url_error = _DIRECT_URL_UNAVAILABLE_MESSAGE
+                        results = []
+                    else:
+                        metadata = extractor(
+                            direct_url_candidate["url"],
+                            direct_url_candidate["source"],
+                            session.cancel_event,
+                            deadline=time.monotonic() + 2.5,
+                        )
+                        direct_url_error = _direct_track_metadata_rejection(metadata)
+                        if direct_url_error is not None:
+                            results = []
+                        else:
+                            artist = (
+                                metadata.get("artist")
+                                or metadata.get("uploader")
+                                or metadata.get("channel")
+                            )
+                            results = [
+                                {
+                                    **direct_url_candidate,
+                                    **metadata,
+                                    "title": metadata["title"],
+                                    "provider_title": metadata["title"],
+                                    "artist": artist,
+                                    "url": metadata.get("webpage_url")
+                                    or direct_url_candidate["url"],
+                                    "source": direct_url_candidate["source"],
+                                    "is_flat": False,
+                                    "artist_verified": bool(metadata.get("artist")),
+                                    "title_match": True,
+                                    "match_confidence": "high",
+                                    "identity_status": "confirmed",
+                                    "identity_reason": "direct_provider_url",
+                                    "_direct_track": True,
+                                }
+                            ]
+                elif song_candidates:
                     # Prefer the legacy list API so existing integrations and
                     # monkeypatched callers keep observing the established contract.
                     # Use the typed wrapper only when the legacy method is unavailable.
@@ -180,8 +314,16 @@ class MusicAudioSearchWorkflow:
                             "search_candidates_with_fallback_result",
                             None,
                         )
+                    has_unverified_llm = any(
+                        isinstance(candidate, dict)
+                        and candidate.get("_llm_resolved") is True
+                        and candidate.get("_lrclib_verified") is not True
+                        and candidate.get("_catalog_confirmed") is not True
+                        for candidate in song_candidates
+                    )
                     if (
                         len(song_candidates) == 1
+                        or has_unverified_llm
                         or self._is_noisy_lyric_candidate(song_candidates[0])
                     ) and callable(fallback_search_method):
                         try:
@@ -266,17 +408,22 @@ class MusicAudioSearchWorkflow:
                     # provider may return an unrelated popular track for them.
                     # Retry only when the original input itself identifies one
                     # of the verified artist/title candidates.
-                    fallback_candidate = next(
-                        (
-                            song
-                            for song in song_candidates[:5]
-                            if self._query_matches_candidate_identity(query, song)
-                        ),
-                        None,
+                    fallback_candidate = (
+                        None
+                        if direct_url_candidate is not None
+                        else next(
+                            (
+                                song
+                                for song in song_candidates[:5]
+                                if self._query_matches_candidate_identity(query, song)
+                            ),
+                            None,
+                        )
                     )
                     if (
                         not used_parallel_fallback
                         and not results
+                        and not lyric_query
                         and fallback_candidate is not None
                         and not session.cancel_event.is_set()
                         and self._is_current(chat_id, session)
@@ -309,10 +456,10 @@ class MusicAudioSearchWorkflow:
                         else None
                     )
                     if lyric_query:
-                        # A raw lyric fragment is not an artist/title identity.
-                        # DirectAudioSearch keeps such hits explicitly uncertain;
-                        # the ordinary MusicSearch path must not promote relevance
-                        # into a confirmed identity.
+                        # Preserve the dedicated raw-lyric discovery contract.
+                        # Its implementation delegates to MusicSearch with a
+                        # fresh audio-search budget; do not pass the lyrics
+                        # deadline or its remaining time into that operation.
                         search_method = getattr(
                             self._music_service, "search_with_discovery", None
                         )
@@ -324,19 +471,24 @@ class MusicAudioSearchWorkflow:
                                 progress_callback=notify_extended_search,
                             )
                         else:
-                            # Older injected MusicService implementations may
-                            # expose only the legacy list search API. Keep that
-                            # integration usable; results remain user-selectable
-                            # and are never downloaded automatically.
-                            legacy_search = getattr(self._music_service, "search", None)
-                            if callable(legacy_search):
-                                self._logger.debug(
-                                    "[MUSIC][AUDIO][LEGACY_DISCOVERY_FALLBACK] "
-                                    "chat=%s search=%s",
-                                    chat_id,
-                                    session.session_id,
+                            search_method = getattr(
+                                self._music_service, "search", None
+                            )
+                            if search_method is None:
+                                search_method = getattr(
+                                    self._music_service, "search_tracks", None
                                 )
-                                results = call_provider_search(legacy_search, query)
+                            if callable(search_method):
+                                results = call_provider_search(
+                                    search_method,
+                                    query,
+                                    progress_callback=notify_extended_search,
+                                    **(
+                                        {"expected": expected_candidate}
+                                        if expected_candidate
+                                        else {}
+                                    ),
+                                )
                             else:
                                 results = None
                     else:
@@ -354,6 +506,49 @@ class MusicAudioSearchWorkflow:
                                 if expected_candidate
                                 else {}
                             ),
+                        )
+
+                has_verified_song_candidate = any(
+                    isinstance(candidate, dict)
+                    and (
+                        candidate.get("_lrclib_verified") is True
+                        or candidate.get("_catalog_confirmed") is True
+                        or str(candidate.get("identity_status") or "").casefold()
+                        == "confirmed"
+                        or candidate.get("_llm_resolved") is not True
+                    )
+                    for candidate in song_candidates or ()
+                )
+                should_retry_lyric_discovery = bool(
+                    song_candidates
+                    and (
+                        lyric_query
+                        or session.lyric_query
+                        or not has_verified_song_candidate
+                    )
+                )
+                if (
+                    not used_parallel_fallback
+                    and not results
+                    and should_retry_lyric_discovery
+                    and not session.cancel_event.is_set()
+                    and self._is_current(chat_id, session)
+                ):
+                    discovery_method = getattr(
+                        self._music_service, "search_with_discovery", None
+                    )
+                    if callable(discovery_method):
+                        self._logger.info(
+                            "[MUSIC][CANDIDATES][LYRIC_DISCOVERY_FALLBACK] chat=%s search=%s",
+                            chat_id,
+                            session.session_id,
+                        )
+                        results = call_provider_search(
+                            discovery_method,
+                            query,
+                            max_results=5,
+                            lyric_query=True,
+                            progress_callback=notify_extended_search,
                         )
 
                 self._logger.info(
@@ -378,79 +573,77 @@ class MusicAudioSearchWorkflow:
                         session.session_id,
                         len(query),
                     )
-                    # Close the progress-notification window before publishing
-                    # the terminal outcome. A delayed provider callback must not
-                    # resurrect the "extended search" status after this point.
-                    no_results_text = (
+                    no_results_text = direct_url_error or (
                         "Не получилось найти подходящую аудиозапись. "
                         "Попробуй уточнить название и исполнителя или прислать "
                         "другую строчку из песни."
                     )
+                    self._user_logger.info(
+                        "OUT | chat=%s | action=music_search | status=no_results | "
+                        "search=%s | text=%s",
+                        chat_id,
+                        session.session_id,
+                        no_results_text,
+                    )
+                    can_accept_clue = (
+                        not session.unavailable_sources
+                        and self._has_valid_owner(session)
+                    )
                     with session.ui_lock:
-                        session.phase = "awaiting_clue"
-                        session.awaiting_clue_expires_at = (
-                            time.monotonic() + self._awaiting_clue_ttl_seconds
+                        # Publish the no-results outcome before opening clue mode;
+                        # the clue prompt must not replace the terminal result.
+                        session.phase = (
+                            "audio_candidates"
+                            if session.unavailable_sources
+                            else "completed"
                         )
-                        terminal_message_attempted = True
-                        try:
-                            send_parameters = inspect.signature(
-                                self._send_audio_results
-                            ).parameters
-                        except (TypeError, ValueError):
-                            send_parameters = {}
-                        accepts_kwargs = any(
-                            parameter.kind is inspect.Parameter.VAR_KEYWORD
-                            for parameter in send_parameters.values()
-                        )
-                        send_kwargs = (
-                            {"notice": no_results_text}
-                            if (
-                                not session.unavailable_sources
-                                and ("notice" in send_parameters or accepts_kwargs)
+                        session.awaiting_clue_expires_at = None
+                    terminal_message_attempted = True
+                    try:
+                        send_parameters = inspect.signature(
+                            self._send_audio_results
+                        ).parameters
+                    except (TypeError, ValueError):
+                        send_parameters = {}
+                    accepts_kwargs = any(
+                        parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in send_parameters.values()
+                    )
+                    send_kwargs = (
+                        {"notice": no_results_text}
+                        if "notice" in send_parameters or accepts_kwargs
+                        else {}
+                    )
+                    # Do not hold session.ui_lock here: the presenter acquires
+                    # the same lock while updating the result message.
+                    self._send_audio_results(
+                        chat_id,
+                        session,
+                        [],
+                        **send_kwargs,
+                    )
+                    with session.ui_lock:
+                        if can_accept_clue and session.phase == "completed":
+                            self._enable_awaiting_clue(
+                                chat_id,
+                                session,
+                                send_prompt=False,
                             )
-                            else {}
-                        )
-                        # Reuse the result presenter for the empty outcome so it
-                        # removes an obsolete lyric-selection keyboard before
-                        # publishing the terminal no-results message.
-                        self._send_audio_results(
-                            chat_id,
-                            session,
-                            [],
-                            **send_kwargs,
-                        )
-                        if session.unavailable_sources:
-                            session.phase = "audio_candidates"
-                            session.awaiting_clue_expires_at = None
-                        else:
-                            session.phase = "awaiting_clue"
-                            session.awaiting_clue_expires_at = (
-                                time.monotonic() + self._awaiting_clue_ttl_seconds
-                            )
-                    # The result presenter owns the single terminal publication
-                    # log; do not emit a duplicate OUT/NO_RESULTS_SHOWN record here.
                     self._clear_search_status_safely(chat_id, session)
                     return
 
                 # Close the progress window before publishing the final results.
                 with session.ui_lock:
                     session.phase = "finalizing"
-                    # Never download automatically: show up to five options and
-                    # wait for the user's explicit selection.
                     terminal_message_attempted = True
                     self._send_audio_results(chat_id, session, results[:5])
                     if session.phase == "finalizing":
                         if not session.audio_results:
                             session.audio_results = list(results[:5])
-                        session.phase = (
-                            "audio_candidates"
-                            if session.audio_results
-                            else "awaiting_clue"
-                        )
-                        if session.phase == "awaiting_clue":
-                            session.awaiting_clue_expires_at = (
-                                time.monotonic() + self._awaiting_clue_ttl_seconds
-                            )
+                        if session.audio_results:
+                            session.phase = "audio_candidates"
+                        else:
+                            self._enable_awaiting_clue(chat_id, session)
                     if (
                         session.phase == "completed"
                         and not session.audio_results
@@ -458,12 +651,7 @@ class MusicAudioSearchWorkflow:
                     ):
                         # The presenter may filter every raw candidate. Keep
                         # this no-results outcome refinable like an empty search.
-                        session.phase = "awaiting_clue"
-                        session.awaiting_clue_expires_at = (
-                            time.monotonic() + self._awaiting_clue_ttl_seconds
-                        )
-                # The initial "searching" status is no longer useful once the
-                # result keyboard has been published; remove it on success too.
+                        self._enable_awaiting_clue(chat_id, session)
                 self._clear_search_status_safely(chat_id, session)
 
             except Exception:
@@ -477,10 +665,7 @@ class MusicAudioSearchWorkflow:
                         session.phase in {"finalizing", "completed", "audio_candidates"}
                         and not session.audio_results
                     ):
-                        session.phase = "awaiting_clue"
-                        session.awaiting_clue_expires_at = (
-                            time.monotonic() + self._awaiting_clue_ttl_seconds
-                        )
+                        self._enable_awaiting_clue(chat_id, session)
                     self._clear_search_status_safely(chat_id, session)
                     return
                 if (
@@ -499,10 +684,7 @@ class MusicAudioSearchWorkflow:
                         session.session_id,
                     )
                     with session.ui_lock:
-                        session.phase = "awaiting_clue"
-                        session.awaiting_clue_expires_at = (
-                            time.monotonic() + self._awaiting_clue_ttl_seconds
-                        )
+                        self._enable_awaiting_clue(chat_id, session)
                         sent_message = self._send_session_message(
                             chat_id,
                             session,
@@ -530,20 +712,12 @@ class MusicAudioSearchWorkflow:
             """Publish a recoverable outcome when the queue cannot start a worker."""
             if not self._is_current(chat_id, session) or session.cancel_event.is_set():
                 return
-            owner_id = session.owner_id
-            can_resume = (
-                isinstance(owner_id, int)
-                and not isinstance(owner_id, bool)
-                and owner_id > 0
-            )
+            can_resume = self._has_valid_owner(session)
             with session.ui_lock:
                 if session.phase != "audio_search":
                     return
                 if can_resume:
-                    session.phase = "awaiting_clue"
-                    session.awaiting_clue_expires_at = (
-                        time.monotonic() + self._awaiting_clue_ttl_seconds
-                    )
+                    self._enable_awaiting_clue(chat_id, session)
                     message = (
                         "Не удалось запустить поиск аудио. "
                         "Попробуй ещё раз немного позже."
@@ -571,7 +745,5 @@ class MusicAudioSearchWorkflow:
             on_start_failure=restore_after_worker_start_failure,
         )
         if not started and self._is_current(chat_id, session):
-            # Queue rejection means no worker will own this session. Do not
-            # leave it in audio_search with a stale status message.
             session.phase = "completed"
             self._clear_search_status_safely(chat_id, session)

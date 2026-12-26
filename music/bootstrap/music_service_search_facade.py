@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 from copy import deepcopy
 from typing import Callable
@@ -35,6 +36,22 @@ class MusicServiceSearchFacade:
         """Build the yt-dlp adapter with explicit infrastructure dependencies."""
         return self._yt_dlp_provider_component
 
+    def resolve_direct_track_url(
+        self,
+        url: str,
+        source: str,
+        cancel_event: threading.Event | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> dict | None:
+        """Resolve a direct provider URL through the application search use case."""
+        return self._music_search().resolve_direct_track_url(
+            url,
+            source,
+            cancel_event,
+            deadline=deadline,
+        )
+
     def search_with_discovery_result(
         self,
         query: str,
@@ -53,16 +70,32 @@ class MusicServiceSearchFacade:
         expected = {} if lyric_query else None
 
         def execute(limit: int, event):
-            return self._music_search().search(
-                query,
-                max_results=limit,
-                cancel_event=event,
-                expected=expected,
-                cache_max_results=max_results,
-                allow_unverified=lyric_query,
-                return_outcome=True,
-                progress_callback=progress_callback,
+            search_impl = self._music_search()
+            search_kwargs = {
+                "max_results": limit,
+                "cancel_event": event,
+                "expected": expected,
+                "cache_max_results": max_results,
+                "allow_unverified": lyric_query,
+                "return_outcome": True,
+                "progress_callback": progress_callback,
+            }
+            try:
+                parameters = inspect.signature(search_impl.search).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            lyric_query_parameter = parameters.get("lyric_query")
+            accepts_lyric_keyword = (
+                lyric_query_parameter is not None
+                and lyric_query_parameter.kind
+                is not inspect.Parameter.POSITIONAL_ONLY
+            ) or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
             )
+            if accepts_lyric_keyword:
+                search_kwargs["lyric_query"] = lyric_query
+            return search_impl.search(query, **search_kwargs)
 
         result = execute(max_results, cancel_event)
         if isinstance(result, SearchResult):
@@ -73,11 +106,6 @@ class MusicServiceSearchFacade:
             items = deepcopy(list(result or ())[:max_results])
             outcome = None
             metadata = {}
-        if lyric_query:
-            for item in items:
-                if isinstance(item, dict):
-                    item["identity_status"] = "uncertain"
-                    item["identity_reason"] = "direct_lyric_query_fallback"
         return SearchResult(
             primary=tuple(items),
             outcome=outcome,
@@ -175,11 +203,14 @@ class MusicServiceSearchFacade:
             return search_component.search(query, **search_kwargs)
 
         try:
-            results = self._single_flight.do(
-                key,
-                execute_search,
-                cancel_event=cancel_event,
-            )
+            if cancel_event is not None:
+                # Caller cancellation must not cancel a shared SingleFlight leader.
+                results = execute_search()
+            else:
+                results = self._single_flight.do(
+                    key,
+                    execute_search,
+                )
         except (SingleFlightCancelled, SingleFlightTimeout):
             return None
         return deepcopy(results[:max_results]) if results else None

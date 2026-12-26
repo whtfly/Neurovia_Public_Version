@@ -141,6 +141,11 @@ class LyricsGeniusSearchPipelineMixin:
         if cancel_event is not None and cancel_event.is_set():
             return None
         if deadline is not None and deadline.expired():
+            record_outcome(
+                ProviderStatus.TIMEOUT,
+                error_type="DeadlineExceeded",
+                retryable=True,
+            )
             return None
 
         explicit_artist, explicit_title = parse_provider_track_title(query)
@@ -206,6 +211,14 @@ class LyricsGeniusSearchPipelineMixin:
         if (
             cancel_event is not None and cancel_event.is_set()
         ) or time.monotonic() >= deadline_at:
+            if (
+                cancel_event is None or not cancel_event.is_set()
+            ) and not outcome_recorded and time.monotonic() >= deadline_at:
+                record_outcome(
+                    ProviderStatus.TIMEOUT,
+                    error_type="DeadlineExceeded",
+                    retryable=True,
+                )
             return None
         if not planned_queries:
             planned_queries = [clean_query]
@@ -534,6 +547,12 @@ class LyricsGeniusSearchPipelineMixin:
                     and _normalise(item["artist"]) == _normalise(matched_artist)
                 ]
 
+            if time.monotonic() >= deadline_at and not outcome_recorded:
+                record_outcome(
+                    ProviderStatus.TIMEOUT,
+                    error_type="DeadlineExceeded",
+                    retryable=True,
+                )
             if not candidates and not matched_artist:
                 logger.info("Genius не нашёл кандидатов по запросу.")
                 return None
@@ -562,6 +581,12 @@ class LyricsGeniusSearchPipelineMixin:
                 clean_query,
             )
 
+            if time.monotonic() >= deadline_at and not outcome_recorded:
+                record_outcome(
+                    ProviderStatus.TIMEOUT,
+                    error_type="DeadlineExceeded",
+                    retryable=True,
+                )
             result = {
                 "artist": primary["artist"],
                 "title": primary["title"],

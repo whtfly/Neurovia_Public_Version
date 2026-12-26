@@ -73,7 +73,11 @@ def register_music_routes(
         upload_may_complete = cancel_music_search(chat_id, actor_id=actor_id)
         if cancel_popular_search is not None:
             cancel_popular_search(chat_id=chat_id, actor_id=actor_id)
-        delete_music_screen(chat_id, actor_id=actor_id)
+        delete_music_screen(
+            chat_id,
+            actor_id=actor_id,
+            preserve_lyrics_page_markup=True,
+        )
         ai_service.clear_session(chat_id, actor_id)
         response_text = (
             "Поиск отменён. Отправка аудио уже началась, поэтому файл ещё может прийти. "

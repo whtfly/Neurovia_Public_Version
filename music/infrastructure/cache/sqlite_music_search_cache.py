@@ -44,7 +44,7 @@ class SQLiteMusicSearchCacheMixin:
                 continue
             if value is None or isinstance(value, (str, int, float, bool)):
                 safe[field] = value
-            elif field == "raw_metadata" and isinstance(value, dict):
+            elif field in {"raw_metadata", "_query_terms"} and isinstance(value, dict):
                 safe[field] = {
                     str(key): item
                     for key, item in value.items()

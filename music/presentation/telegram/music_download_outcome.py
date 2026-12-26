@@ -172,20 +172,15 @@ class MusicDownloadOutcomeMixin:
                 reason="telegram_confirmation_unknown",
             )
             if self._is_current(chat_id, session):
-                # Do not leave a retry button active after an
-                # ambiguous upload. The user must verify delivery and
-                # start a fresh search if the audio did not arrive.
-                session.phase = "awaiting_clue"
-                session.awaiting_clue_expires_at = (
-                    time.monotonic() + self._awaiting_clue_ttl_seconds
-                )
+                # Do not leave a retry button active after an ambiguous upload.
+                # Require a fresh search if the audio did not arrive.
+                session.phase = "completed"
+                session.awaiting_clue_expires_at = None
                 try:
                     self._send_session_message(
                         chat_id,
                         session,
-                        "Telegram не подтвердил результат отправки. Файл мог уже прийти — "
-                        "сначала проверь чат, чтобы не получить дубликат. Если файла нет, "
-                        "запусти поиск заново.",
+                        "Telegram не подтвердил отправку. Проверь чат: файл мог уже прийти. Если его нет, запусти поиск заново.",
                     )
                 except Exception:
                     self._logger.warning(
@@ -194,6 +189,35 @@ class MusicDownloadOutcomeMixin:
                         session.session_id,
                         exc_info=True,
                     )
+                    activate_awaiting_clue = getattr(
+                        self, "_activate_awaiting_clue", None
+                    )
+                    if callable(activate_awaiting_clue):
+                        try:
+                            activate_awaiting_clue(
+                                chat_id,
+                                session,
+                                send_prompt=False,
+                            )
+                        except Exception:
+                            self._logger.warning(
+                                "[MUSIC][SESSION][CLUE_MODE_RESTORE_FAILED] "
+                                "chat=%s search=%s",
+                                chat_id,
+                                session.session_id,
+                                exc_info=True,
+                            )
+                            session.phase = "awaiting_clue"
+                            session.awaiting_clue_expires_at = (
+                                time.monotonic()
+                                + float(getattr(self, "_awaiting_clue_ttl_seconds", 180.0))
+                            )
+                    else:
+                        session.phase = "awaiting_clue"
+                        session.awaiting_clue_expires_at = (
+                            time.monotonic()
+                            + float(getattr(self, "_awaiting_clue_ttl_seconds", 180.0))
+                        )
                 finally:
                     if message_id is not None:
                         try:
@@ -263,10 +287,31 @@ class MusicDownloadOutcomeMixin:
                         exc_info=True,
                     )
             else:
-                session.phase = "awaiting_clue"
-                session.awaiting_clue_expires_at = (
-                    time.monotonic() + self._awaiting_clue_ttl_seconds
-                )
+                activate_awaiting_clue = getattr(self, "_activate_awaiting_clue", None)
+                if callable(activate_awaiting_clue):
+                    try:
+                        activate_awaiting_clue(
+                            chat_id,
+                            session,
+                            send_prompt=False,
+                        )
+                    except Exception:
+                        self._logger.warning(
+                            "[MUSIC][SESSION][CLUE_MODE_ACTIVATION_FAILED] "
+                            "chat=%s session=%s",
+                            chat_id,
+                            session.session_id,
+                            exc_info=True,
+                        )
+                        session.phase = "awaiting_clue"
+                        session.awaiting_clue_expires_at = (
+                            time.monotonic() + self._awaiting_clue_ttl_seconds
+                        )
+                else:
+                    session.phase = "awaiting_clue"
+                    session.awaiting_clue_expires_at = (
+                        time.monotonic() + self._awaiting_clue_ttl_seconds
+                    )
                 try:
                     self._send_session_message(
                         chat_id,

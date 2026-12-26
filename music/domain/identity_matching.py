@@ -5,11 +5,43 @@ from __future__ import annotations
 import re
 from difflib import SequenceMatcher
 
+from music.domain.metadata_sanitizer import (
+    clean_artist_name,
+    sanitize_track_metadata,
+    split_collaborator_artists,
+)
 from music.domain.text_normalization import (
     normalize_match_text,
     transliterate_phonetic_ru_en,
     transliterate_words,
 )
+
+
+def _artist_identity_keys(value: object) -> set[str]:
+    """Return exact normalized and transliterated keys for each collaborator."""
+    keys: set[str] = set()
+    for artist in split_collaborator_artists(value):
+        normalized = normalize_match_text(artist)
+        if not normalized:
+            continue
+        keys.add(normalized)
+        compact = re.sub(r"[\W_]+", "", normalized)
+        if compact:
+            keys.add(compact)
+        phonetic = transliterate_phonetic_ru_en(artist)
+        latin = transliterate_words(artist)
+        keys.add(normalize_match_text(phonetic))
+        keys.add(normalize_match_text(latin))
+        keys.add(normalize_match_text(transliterate_words(phonetic)))
+        keys.add(normalize_match_text(transliterate_phonetic_ru_en(latin)))
+    return {key for key in keys if key}
+
+
+def _collaborators_share_identity(expected: object, actual: object) -> bool:
+    """Match a shared collaborator across punctuation and common transliterations."""
+    return bool(
+        _artist_identity_keys(expected).intersection(_artist_identity_keys(actual))
+    )
 
 
 def title_identity_variants(value: object) -> tuple[str, ...]:
@@ -28,6 +60,14 @@ def title_identity_variants(value: object) -> tuple[str, ...]:
     title = re.sub(
         r"\s+(?:official\s+(?:audio|video|music\s+video)|"
         r"lyric(?:s)?(?:\s+video)?|music\s+video)$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    ).strip()
+    # Providers vary between "feat.", "ft." and "featuring" for the same
+    # collaborator credit. It is metadata, not part of the recording title.
+    title = re.sub(
+        r"\s+(?:feat(?:uring)?|ft)\.?\s+.+$",
         "",
         title,
         flags=re.IGNORECASE,
@@ -131,7 +171,13 @@ _VERSION_MARKER_PATTERNS = (
     r"remix",
     r"remaster(?:ed)?",
     r"slowed(?:\s*(?:\+|and)?\s*reverb)?",
+    r"speed\s*up",
     r"sped(?:\s+up)?",
+    r"mashup",
+    r"bass\s*boosted",
+    r"reverb",
+    r"8d(?:\s+audio)?",
+    r"parody",
     r"stripped",
     r"unplugged",
     r"акустическ\w*",
@@ -194,6 +240,12 @@ def _identity_similarity(expected: object, actual: object) -> float:
     actual_text = _identity_normalize(actual)
     if not expected_text or not actual_text:
         return 0.0
+    # Providers inconsistently insert spaces or punctuation inside artist names.
+    # A compact Unicode-aware form makes harmless formatting differences exact.
+    compact_expected = re.sub(r"[\W_]+", "", expected_text)
+    compact_actual = re.sub(r"[\W_]+", "", actual_text)
+    if compact_expected and compact_expected == compact_actual:
+        return 1.0
     expected_tokens = _identity_tokens(expected_text)
     actual_tokens = _identity_tokens(actual_text)
     shared = expected_tokens & actual_tokens
@@ -246,24 +298,44 @@ def evaluate_candidate_identity(
     """Classify track identity using symmetric title and artist evidence."""
     expected = expected or {}
     raw_expected_title = str(expected.get("title") or query or "").strip()
-    raw_actual_title = str(track.get("title") or "").strip()
-    expected_artist = str(expected.get("artist") or "").strip()
-    actual_title_for_compatibility = raw_actual_title
-    if expected_artist:
-        artist_prefix = re.match(
-            r"^\s*(.+?)\s+[-–—:]\s+(.+)$",
+    raw_actual_title = str(
+        track.get("provider_title") or track.get("title") or ""
+    ).strip()
+    canonical_actual_title = str(
+        track.get("canonical_title")
+        or sanitize_track_metadata(
             raw_actual_title,
+            track.get("canonical_artist") or track.get("artist"),
+        ).canonical_title
+    )
+    canonical_expected_title = sanitize_track_metadata(
+        raw_expected_title, preserve_parsed_artist=False
+    ).canonical_title
+    expected_artist = str(
+        clean_artist_name(
+            expected.get("canonical_artist") or expected.get("artist")
         )
-        if (
-            artist_prefix
-            and _identity_similarity(expected_artist, artist_prefix.group(1)) >= 0.84
+        or expected.get("artist")
+        or ""
+    ).strip()
+    # Canonical metadata may intentionally strip upload/version annotations.
+    # Use the provider's original title for version compatibility so a live,
+    # remix, cover, or acoustic recording cannot pass merely because its
+    # canonical title was normalized back to the studio title.
+    if not title_versions_compatible(raw_expected_title, raw_actual_title):
+        # Lyrics/catalog resolution can intentionally point to the canonical
+        # base song while the only audio upload carries a verified version label.
+        # Accept that mapping only when the provider's canonical title is an
+        # exact match and its artist metadata has already been verified.
+        canonical_title_match = (
+            normalize_match_text(canonical_actual_title)
+            == normalize_match_text(canonical_expected_title)
+        )
+        if not (
+            canonical_title_match
+            and track.get("artist_verified") is True
         ):
-            actual_title_for_compatibility = artist_prefix.group(2)
-    if not title_versions_compatible(
-        raw_expected_title,
-        actual_title_for_compatibility,
-    ):
-        return {"status": "rejected", "reason": "title_mismatch"}
+            return {"status": "rejected", "reason": "title_mismatch"}
 
     normalized_artist = normalize_match_text(expected_artist)
     raw_actual_variants = title_identity_variants(raw_actual_title)
@@ -296,7 +368,7 @@ def evaluate_candidate_identity(
         actual_variants.append(normalized_actual)
 
     title_match = False
-    for expected_variant in title_identity_variants(raw_expected_title):
+    for expected_variant in title_identity_variants(canonical_expected_title):
         expected_tokens = _identity_tokens(expected_variant)
         if not expected_tokens:
             continue
@@ -375,8 +447,10 @@ def evaluate_candidate_identity(
         else ""
     )
     provider_labels = {"youtube", "soundcloud", "vk"}
-    artist = str(track.get("artist") or "").strip()
-    channel = str(track.get("channel") or "").strip()
+    artist = str(
+        clean_artist_name(track.get("canonical_artist") or track.get("artist")) or ""
+    ).strip()
+    channel = str(clean_artist_name(track.get("channel")) or "").strip()
     artist_verified_flag = track.get("artist_verified")
     if artist_verified_flag is None:
         artist_verified_flag = bool(artist)
@@ -408,6 +482,11 @@ def evaluate_candidate_identity(
         if artist_evidence
         else 0.4
     )
+    expected_collaborators = clean_artist_name(expected_artist) or expected_artist
+    actual_collaborators = clean_artist_name(artist) or artist
+    if _collaborators_share_identity(expected_collaborators, actual_collaborators):
+        artist_score = max(artist_score, 0.86)
+        has_artist_metadata = True
     if has_artist_metadata:
         if artist_score < 0.84:
             return {"status": "rejected", "reason": "artist_mismatch"}

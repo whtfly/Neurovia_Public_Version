@@ -150,7 +150,6 @@ def build_music_handler_ui_runtime(
         lyrics_service=lyrics_service,
         lyrics_key=lyrics_state.key,
         get_lyrics_pages=lyrics_state.get_pages,
-        get_lyrics_mode=lyrics_state.get_mode,
         get_lyrics_title=lyrics_state.get_title,
         set_lyrics_last_page=lyrics_state.set_last_page,
         store_lyrics_state=lyrics_state.store,

@@ -19,7 +19,7 @@ logger = logging.getLogger("music.catalog.itunes")
 
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
 DEFAULT_TIMEOUT = (2.5, 6.0)
-MAX_LIMIT = 25
+MAX_LIMIT = 50
 MAX_RESPONSE_BYTES = 1_000_000
 
 
@@ -59,7 +59,12 @@ class ITunesCatalog:
         bounded_limit = max(1, min(int(limit), MAX_LIMIT))
         remaining = deadline.remaining_seconds()
         stage_budget = min(self._timeout[0], remaining)
-        connect_timeout = min(self._timeout[0], stage_budget * 0.25)
+        connect_timeout = min(
+            self._timeout[0],
+            max(0.45, stage_budget * 0.45)
+            if stage_budget > 0.6
+            else stage_budget * 0.4,
+        )
         read_timeout = min(
             self._timeout[1],
             max(0.001, stage_budget - connect_timeout),

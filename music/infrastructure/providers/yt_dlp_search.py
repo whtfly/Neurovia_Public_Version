@@ -187,11 +187,6 @@ class YtDlpSearchMixin:
 
             if deadline is not None and deadline.expired():
                 provider_error = True
-                record_provider_failure(
-                    "YouTube",
-                    operation="search",
-                    cooldown_seconds=45.0,
-                )
                 record_outcome(
                     self.provider_status.TIMEOUT,
                     error_type="ProviderTimeout",
@@ -272,7 +267,10 @@ class YtDlpSearchMixin:
             )
             server_error = _YtDlpLogger._is_server_error(message)
             age_restricted = _YtDlpLogger._is_age_restriction(message)
-            if rate_limited or provider_timeout or bot_check or server_error:
+            if (
+                (rate_limited or provider_timeout or bot_check or server_error)
+                and deadline is None
+            ):
                 record_provider_failure(
                     "YouTube",
                     operation="search",
@@ -321,16 +319,15 @@ class YtDlpSearchMixin:
             logger.exception("[MUSIC][SOURCE][YOUTUBE][ERROR] query_len=%s", len(query))
         finally:
             self.dependencies.youtube_search_semaphore.release()
-            if provider_error or (cancel_event is not None and cancel_event.is_set()):
+            if (
+                provider_error
+                or (deadline is not None and deadline.expired())
+                or (cancel_event is not None and cancel_event.is_set())
+            ):
                 abandon_provider_probe("YouTube", operation="search")
 
         if deadline is not None and deadline.expired() and not provider_error:
             provider_error = True
-            record_provider_failure(
-                "YouTube",
-                operation="search",
-                cooldown_seconds=45.0,
-            )
             record_outcome(
                 self.provider_status.TIMEOUT,
                 error_type="ProviderTimeout",
@@ -511,25 +508,9 @@ class YtDlpSearchMixin:
                     f"scsearch{max_results * 2}:{query}", download=False
                 )
 
-            if deadline is not None and deadline.expired():
-                provider_error = True
-                record_provider_failure(
-                    "SoundCloud",
-                    operation="search",
-                    cooldown_seconds=45.0,
-                )
-                record_outcome(
-                    self.provider_status.TIMEOUT,
-                    error_type="ProviderTimeout",
-                    retryable=True,
-                )
-                return []
-
             if info and "entries" in info:
                 for entry in info["entries"]:
                     if cancel_event is not None and cancel_event.is_set():
-                        break
-                    if deadline is not None and deadline.expired():
                         break
                     if not entry:
                         continue
@@ -562,6 +543,18 @@ class YtDlpSearchMixin:
                         ).to_dict()
                     )
 
+            if cancel_event is not None and cancel_event.is_set():
+                record_outcome(self.provider_status.CANCELLED)
+            elif deadline is not None and deadline.expired():
+                provider_error = True
+                record_outcome(
+                    self.provider_status.PARTIAL
+                    if results
+                    else self.provider_status.TIMEOUT,
+                    error_type="ProviderTimeout",
+                    retryable=True,
+                )
+
         except yt_dlp.utils.DownloadError as exc:
             provider_error = True
             message = str(exc)
@@ -578,14 +571,21 @@ class YtDlpSearchMixin:
                 for marker in ("timeout", "timed out", "timed-out")
             )
             server_error = _YtDlpLogger._is_server_error(message)
-            if rate_limited or provider_timeout or server_error:
+            if (
+                (rate_limited or provider_timeout or server_error)
+                and deadline is None
+            ):
                 record_provider_failure(
                     "SoundCloud",
                     operation="search",
                     cooldown_seconds=90.0 if rate_limited else 45.0,
                 )
             record_outcome(
-                self.provider_status.TIMEOUT,
+                self.provider_status.RATE_LIMITED
+                if rate_limited
+                else self.provider_status.TIMEOUT
+                if provider_timeout
+                else self.provider_status.ERROR,
                 error_type=(
                     "RateLimited"
                     if rate_limited
@@ -620,16 +620,15 @@ class YtDlpSearchMixin:
             )
         finally:
             self.dependencies.soundcloud_search_semaphore.release()
-            if provider_error or (cancel_event is not None and cancel_event.is_set()):
+            if (
+                provider_error
+                or (deadline is not None and deadline.expired())
+                or (cancel_event is not None and cancel_event.is_set())
+            ):
                 abandon_provider_probe("SoundCloud", operation="search")
 
         if deadline is not None and deadline.expired() and not provider_error:
             provider_error = True
-            record_provider_failure(
-                "SoundCloud",
-                operation="search",
-                cooldown_seconds=45.0,
-            )
             record_outcome(
                 self.provider_status.TIMEOUT,
                 error_type="ProviderTimeout",

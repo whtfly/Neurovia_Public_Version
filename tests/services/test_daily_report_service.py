@@ -16,22 +16,17 @@ from storage.sqlite_moderation_store import SQLiteModerationStore
 
 
 class FakeBot:
-    """Capture Telegram report sends and optionally fail document delivery."""
+    """Capture Telegram summary sends and optionally fail message delivery."""
 
-    def __init__(self, fail_document=False):
+    def __init__(self, fail_message=False):
         self.messages = []
-        self.documents = []
-        self.fail_document = fail_document
+        self.fail_message = fail_message
 
     def send_message(self, chat_id, text, **kwargs):
+        if self.fail_message:
+            raise OSError("network unavailable")
         self.messages.append((chat_id, text, kwargs))
         return SimpleNamespace(text=text)
-
-    def send_document(self, chat_id, document, **kwargs):
-        if self.fail_document:
-            raise OSError("network unavailable")
-        self.documents.append((chat_id, document.read(), kwargs))
-        return object()
 
 
 def test_daily_report_store_migrates_existing_queue_schema(tmp_path):
@@ -100,8 +95,8 @@ def test_daily_report_excludes_zero_token_user_usage_and_models(tmp_path):
     assert report["groq"]["by_model"] == {}
 
 
-def test_daily_report_sends_summary_and_json_document(tmp_path):
-    """The report summary and the matching JSON document are both delivered."""
+def test_daily_report_sends_only_summary_and_keeps_internal_snapshot(tmp_path):
+    """Telegram receives one HTML summary; the JSON snapshot remains internal."""
     database = tmp_path / "neurovia.sqlite3"
     metrics = SQLiteRuntimeMetricsStore(database, daily_retention_days=90)
     users = SQLiteUserStore(database)
@@ -135,8 +130,10 @@ def test_daily_report_sends_summary_and_json_document(tmp_path):
 
     assert service.run_pending() == 1
     assert len(bot.messages) == 1
-    assert len(bot.documents) == 1
-    payload = json.loads(bot.documents[0][1].decode("utf-8"))
+    assert bot.messages[0][2]["parse_mode"] == "HTML"
+    payload = json.loads(
+        (tmp_path / "reports" / "daily-2026-12-12.json").read_text(encoding="utf-8")
+    )
     assert payload["date"] == "2026-12-12"
     assert payload["activity"]["requests"] == 1
     assert payload["activity"]["ai_requests"] == 1
@@ -149,73 +146,32 @@ def test_daily_report_sends_summary_and_json_document(tmp_path):
         "errors": 0,
         "unique_users": 1,
     }
-    assert (tmp_path / "reports" / "daily-2026-12-12.json").is_file()
 
 
-def test_daily_report_does_not_resend_summary_when_document_retry_succeeds(
-    tmp_path,
-):
-    """A confirmed summary is not duplicated when only document delivery retries."""
+def test_daily_report_sends_only_one_summary_for_a_completed_day(tmp_path):
+    """A successful summary completes the day without a second delivery channel."""
     database = tmp_path / "neurovia.sqlite3"
     SQLiteRuntimeMetricsStore(database, daily_retention_days=90)
-    bot = FakeBot(fail_document=True)
-    now = [datetime(2026, 12, 13, 0, 0, tzinfo=BOT_TZ)]
+    bot = FakeBot()
     service = DailyReportService(
         bot=bot,
         database_path=database,
         admin_chat_id=-100123,
         reports_dir=tmp_path / "reports",
-        clock=lambda: now[0],
+        clock=lambda: datetime(2026, 12, 13, 0, 0, tzinfo=BOT_TZ),
     )
 
-    assert service.run_pending() == 0
-    assert len(bot.messages) == 1
-    assert service.store.summary_sent("2026-12-12") is True
-
-    bot.fail_document = False
-    now[0] += timedelta(minutes=5)
     assert service.run_pending() == 1
-
-    assert len(bot.messages) == 1
-    assert len(bot.documents) == 1
-
-
-def test_daily_report_preserves_summary_delivery_state_after_restart(tmp_path):
-    """The summary checkpoint survives service recreation and process restart."""
-    database = tmp_path / "neurovia.sqlite3"
-    SQLiteRuntimeMetricsStore(database, daily_retention_days=90)
-    bot = FakeBot(fail_document=True)
-    now = [datetime(2026, 12, 13, 0, 0, tzinfo=BOT_TZ)]
-    service = DailyReportService(
-        bot=bot,
-        database_path=database,
-        admin_chat_id=-100123,
-        reports_dir=tmp_path / "reports",
-        clock=lambda: now[0],
-    )
-
     assert service.run_pending() == 0
+    assert len(bot.messages) == 1
     assert service.store.summary_sent("2026-12-12") is True
 
-    restarted = DailyReportService(
-        bot=bot,
-        database_path=database,
-        admin_chat_id=-100123,
-        reports_dir=tmp_path / "reports",
-        clock=lambda: now[0],
-    )
-    bot.fail_document = False
-    now[0] += timedelta(minutes=5)
-    assert restarted.run_pending() == 1
-    assert len(bot.messages) == 1
-    assert len(bot.documents) == 1
 
-
-def test_daily_report_retries_pair_after_document_failure(tmp_path):
-    """A failed document keeps the day pending and schedules a five-minute retry."""
+def test_daily_report_preserves_completed_state_after_restart(tmp_path):
+    """A completed text-only report remains completed after service recreation."""
     database = tmp_path / "neurovia.sqlite3"
     SQLiteRuntimeMetricsStore(database, daily_retention_days=90)
-    bot = FakeBot(fail_document=True)
+    bot = FakeBot()
     now = datetime(2026, 12, 13, 0, 0, tzinfo=BOT_TZ)
     service = DailyReportService(
         bot=bot,
@@ -225,9 +181,35 @@ def test_daily_report_retries_pair_after_document_failure(tmp_path):
         clock=lambda: now,
     )
 
-    assert service.run_pending() == 0
+    assert service.run_pending() == 1
+    restarted = DailyReportService(
+        bot=bot,
+        database_path=database,
+        admin_chat_id=-100123,
+        reports_dir=tmp_path / "reports",
+        clock=lambda: now,
+    )
+    assert restarted.run_pending() == 0
     assert len(bot.messages) == 1
-    assert not bot.documents
+    assert restarted.store.summary_sent("2026-12-12") is True
+
+
+def test_daily_report_retries_summary_after_message_failure(tmp_path):
+    """A failed Telegram summary stays pending and retries after five minutes."""
+    database = tmp_path / "neurovia.sqlite3"
+    SQLiteRuntimeMetricsStore(database, daily_retention_days=90)
+    bot = FakeBot(fail_message=True)
+    now = [datetime(2026, 12, 13, 0, 0, tzinfo=BOT_TZ)]
+    service = DailyReportService(
+        bot=bot,
+        database_path=database,
+        admin_chat_id=-100123,
+        reports_dir=tmp_path / "reports",
+        clock=lambda: now[0],
+    )
+
+    assert service.run_pending() == 0
+    assert not bot.messages
     with service.store._connection() as connection:
         row = connection.execute(
             "SELECT status, attempts, next_retry_at FROM runtime_daily_reports"
@@ -235,7 +217,11 @@ def test_daily_report_retries_pair_after_document_failure(tmp_path):
     assert row["status"] == "pending"
     assert row["attempts"] == 1
     assert row["next_retry_at"] is not None
-    assert (tmp_path / "reports" / "daily-2026-12-12.json").is_file()
+
+    bot.fail_message = False
+    now[0] += timedelta(minutes=5)
+    assert service.run_pending() == 1
+    assert len(bot.messages) == 1
 
 
 def test_daily_report_with_ai_activity_and_no_incoming_requests_is_not_empty():
@@ -332,7 +318,8 @@ def test_daily_report_initializes_metrics_schema_before_first_user_request(tmp_p
 
     assert service.run_pending() == 1
     assert len(bot.messages) == 1
-    assert len(bot.documents) == 1
+    assert "За сутки обращений не было" in bot.messages[0][1]
+    assert (tmp_path / "reports" / "daily-2026-12-12.json").is_file()
     with service.store._connection() as connection:
         row = connection.execute(
             "SELECT requests FROM runtime_daily_stats WHERE day = ?",
@@ -342,7 +329,7 @@ def test_daily_report_initializes_metrics_schema_before_first_user_request(tmp_p
 
 
 def test_retry_reuses_persisted_snapshot_after_metric_retention_prunes_day(tmp_path):
-    """Retries must not rebuild a pending report from already-pruned aggregates."""
+    """A retry uses its saved snapshot even after source aggregates are pruned."""
     database = tmp_path / "neurovia.sqlite3"
     metrics = SQLiteRuntimeMetricsStore(database, daily_retention_days=90)
     metrics.record_user_request(123, datetime(2026, 12, 12, 10, tzinfo=BOT_TZ))
@@ -353,7 +340,7 @@ def test_retry_reuses_persisted_snapshot_after_metric_retention_prunes_day(tmp_p
         feature="chat",
     )
     now = [datetime(2026, 12, 13, 0, 0, tzinfo=BOT_TZ)]
-    bot = FakeBot(fail_document=True)
+    bot = FakeBot(fail_message=True)
     service = DailyReportService(
         bot=bot,
         database_path=database,
@@ -369,10 +356,12 @@ def test_retry_reuses_persisted_snapshot_after_metric_retention_prunes_day(tmp_p
             ("2026-12-12",),
         )
 
-    bot.fail_document = False
+    bot.fail_message = False
     now[0] += timedelta(minutes=5)
     assert service.run_pending() == 1
-    payload = json.loads(bot.documents[0][1].decode("utf-8"))
+    payload = json.loads(
+        (tmp_path / "reports" / "daily-2026-12-12.json").read_text(encoding="utf-8")
+    )
     assert payload["activity"]["requests"] == 1
     assert payload["product"]["ai_feature_usage"]["chat"]["success"] == 1
 
@@ -479,8 +468,8 @@ def test_moderation_retention_preserves_pending_report_day(tmp_path):
     assert row["blocks"] == 1
 
 
-def test_backlog_starts_from_moderation_only_activity_day(tmp_path):
-    """Moderation-only days are not skipped when the report worker was offline."""
+def test_backlog_is_limited_to_yesterday_after_moderation_only_activity(tmp_path):
+    """Old pending days are discarded and only yesterday is queued."""
     database = tmp_path / "neurovia.sqlite3"
     moderation = SQLiteModerationStore(database)
     moderation.set_blocked(
@@ -497,6 +486,13 @@ def test_backlog_starts_from_moderation_only_activity_day(tmp_path):
         clock=lambda: datetime(2026, 12, 13, 0, 0, tzinfo=BOT_TZ),
     )
 
+    with service.store._connection(write=True) as connection:
+        connection.execute(
+            """
+            INSERT INTO runtime_daily_reports (report_day, status)
+            VALUES ('2026-12-10', 'pending')
+            """
+        )
     service.store.ensure_backlog(date(2026, 12, 13))
     with service.store._connection() as connection:
         days = [
@@ -505,15 +501,15 @@ def test_backlog_starts_from_moderation_only_activity_day(tmp_path):
                 "SELECT report_day FROM runtime_daily_reports ORDER BY report_day"
             )
         ]
-    assert days == ["2026-12-10", "2026-12-11", "2026-12-12"]
+    assert days == ["2026-12-12"]
 
 
-def test_daily_report_does_not_mark_none_document_response_as_sent(tmp_path):
-    """A missing Telegram document confirmation keeps the report pending."""
+def test_daily_report_does_not_mark_none_message_response_as_sent(tmp_path):
+    """A missing Telegram message confirmation keeps the report pending."""
     database = tmp_path / "neurovia.sqlite3"
     SQLiteRuntimeMetricsStore(database, daily_retention_days=90)
     bot = FakeBot()
-    bot.send_document = lambda *_args, **_kwargs: None
+    bot.send_message = lambda *_args, **_kwargs: None
     service = DailyReportService(
         bot=bot,
         database_path=database,

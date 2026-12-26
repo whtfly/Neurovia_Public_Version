@@ -36,7 +36,8 @@ def test_runtime_capabilities_describe_neurovia_features_and_controls():
     assert "/reset" in RUNTIME_CAPABILITIES
     assert "Найти и скачать песню" in RUNTIME_CAPABILITIES
     assert "Популярные песни артиста" in RUNTIME_CAPABILITIES
-    assert "Пошутить" in RUNTIME_CAPABILITIES
+    assert "Популярные песни артиста" in RUNTIME_CAPABILITIES
+    assert "Пошутить" not in RUNTIME_CAPABILITIES
     assert "Очистить историю" in RUNTIME_CAPABILITIES
     assert "Shazam" not in RUNTIME_CAPABILITIES
     assert "Groq" not in RUNTIME_CAPABILITIES

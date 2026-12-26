@@ -44,9 +44,12 @@ class MusicDownloadWorkflow(MusicDownloadExecutionMixin):
         config_module,
         awaiting_clue_ttl_seconds: float,
         logger: logging.Logger,
+        activate_awaiting_clue: Callable[..., None] | None = None,
+        lyrics_service=None,
     ) -> None:
         self._bot = bot
         self._music_service = music_service
+        self._lyrics_service = lyrics_service
         self._ai_service = ai_service
         self._sessions = sessions
         self._sessions_lock = sessions_lock
@@ -75,6 +78,7 @@ class MusicDownloadWorkflow(MusicDownloadExecutionMixin):
         self._config = config_module
         self._awaiting_clue_ttl_seconds = awaiting_clue_ttl_seconds
         self._logger = logger
+        self._activate_awaiting_clue = activate_awaiting_clue
 
     def start_download(
         self,

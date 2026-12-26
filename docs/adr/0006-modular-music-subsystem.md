@@ -1,62 +1,38 @@
-# ADR 0006: Modular Music Subsystem
+# ADR 0006: Упрощённая трёхшаговая музыкальная подсистема
 
-- Status: Accepted
-- Date: 2026-12-19
+- Статус: Accepted (актуализировано 2026-12-26)
+- Область: пакет music/
 
-## Context
+## Контекст
 
-The legacy music services combine provider orchestration, lyric matching,
-ranking, and Telegram flow control. Provider timeouts must not erase results
-already returned by another audio source, and lyric-candidate verification
-must not become a hard dependency for audio discovery.
+Исторический музыкальный поиск оброс независимыми resolver-ами, последовательными фазами угадывания, дополнительными provider passes и проверками внутренних деталей. Целевая архитектура сохраняет единый понятный пользовательский маршрут, но допускает ограниченное повторное обращение к недостающему источнику в рамках общего deadline.
 
-## Decision
+## Решение
 
-Introduce the dedicated music package incrementally. The first operational
-slice uses typed provider outcomes, monotonic search deadlines, independent
-provider adapters, and bounded audio discovery. Existing service methods
-remain compatibility entry points while the new adapter path is validated.
+Сохраняется слоистый пакет music/ с границами domain, ports, application, infrastructure, presentation/telegram и bootstrap. Новая музыкальная логика размещается в этих слоях; дублирующие сервисы, state stores и legacy shims не добавляются.
 
-## Invariants
+Единый пользовательский конвейер:
 
-1. Provider statuses distinguish ok, partial, empty, timeout, rate_limited,
-   error, and cancelled. Only empty means a completed search found nothing.
-2. Every provider has a deadline shorter than the containing audio stage.
-   A provider timeout/rate limit/error cannot discard another provider's items.
-3. Audio discovery reports partial when candidates exist but at least one
-   provider degraded. No-results is reported only when no provider returned
-   candidates; degradation remains visible in logs and outcome metadata.
-4. A single or weakly verified lyrics candidate set does not suppress a parallel
-   direct search using the original user query. Both paths share one stage deadline.
-5. Deobfuscation retries are not started when the remaining stage budget is
-   below the minimum useful retry window.
-6. Domain and ports remain independent of Telegram, SQLite, and HTTP clients.
+1. **Санитарный шлюз и маршрутизация.** Пустота, Braille U+2800–U+28FF, отсутствие букв/цифр и slash-команды отсекаются локально до музыкального admission и внешнего I/O. Клавиатурный спам не направляется в AI/Genius/LRCLIB, а сразу идёт в прямой audio search. Явная пара artist/title и Top-10 selection также обходят lyric lookup.
+2. **Параллельная нормализация и evidence lookup.** Для lyric clue Genius, LRCLIB и AI resolver работают в общем deadline до 4,5 секунды. Gemini опционален; при наличии ключа реальные модели обнаруживаются через /v1beta/models, фильтруются по generateContent и сортируются по приоритетам config.GEMINI_FAST_MODELS. При отсутствии доступных моделей используется Groq fallback.
+3. **Audio discovery и доставка.** Обычный audio search запускает YouTube/SoundCloud параллельно с первой волной 8 секунд и дополнительной волной до 8 секунд. Вторая волна нужна, если результатов меньше пяти или один provider не вернул результат. Кандидаты объединяются, проверяются по canonical identity/version и длительности, дедуплицируются и ранжируются.
 
-## Consequences
+## Инварианты
 
-The new AudioDiscovery orchestrator runs provider adapters independently and
-returns a typed aggregate outcome. A legacy adapter maps existing synchronous
-YouTube and SoundCloud methods to the new port without changing their public
-call sites. The handler can request a concurrent direct-query fallback when
-lyrics yields one candidate or a weakly verified top candidate.
+- До пяти релевантных уникальных результатов ранжируются confirmed (✓), probable/title_match (~), uncertain (?); отсутствие confirmed само по себе не является причиной удаления кандидата.
+- Базовый баланс — до 3 YouTube и до 2 SoundCloud; пустой источник может быть компенсирован вторым при сохранении relevance threshold.
+- Длительность не более 900 секунд во всех поисковых и download boundaries; исключений для миксов/сетов/плейлистов нет.
+- Version markers сохраняются в исходном запросе и уточнении; белый список версий не удаляется sanitizer-ом.
+- Однословный запрос не переписывается на случайного артиста; CATALOG_DEGRADED не блокирует provider fallback.
+- canonical_artist/title имеют приоритет над сырым provider title.
+- send_audio использует scalar timeout=60; ReadTimeout и неопределённая доставка не ретраятся.
+- Частичный успех независимых источников сохраняется. Для lyric-derived candidate lookup остаётся отдельный bounded provider stage 8+9 секунд; consensus-specific добор допускается только при нехватке одного provider и в пределах общего deadline.
+- Domain и ports не зависят от Telegram, SQLite и HTTP clients.
 
-The legacy search methods, download queue, Telegram callback state, and
-existing SQLite cache schema are retained. They will be migrated in later
-increments after regression tests pass.
+## Последствия
 
-## Validation
+Маршрутизация остаётся компактной и предсказуемой. Дополнительные provider passes имеют явные условия и deadline, а не запускаются как неограниченная цепочка recovery. Старые этапы и внутренние API не являются контрактом и могут удаляться вместе с их неиспользуемыми тестами.
 
-Unit tests cover provider timeout isolation, partial success, empty results,
-provider exceptions, monotonic deadline capping, and import boundaries.
+## Проверка
 
-
-## Current implementation status
-
-As of 2026-12-21, the audio search/candidate pipeline, Telegram search and
-download workflows, session/worker lifecycle, and popular-artist lookup have
-been extracted under the dedicated `music/` package. Historical
-`services/` and `handlers/` entry points remain only where required for
-compatibility. Lyrics orchestration is still transitional. The current module
-map and remaining constraints are maintained in
-[`MUSIC_ARCHITECTURE.md`](../MUSIC_ARCHITECTURE.md); this status note does not
-change the original decision or its historical context.
+В репозитории сохранены tests/music/test_music_smoke.py (import smoke) и tests/music/test_music_architecture_boundaries.py (границы слоёв). Поведенческие Telegram-сценарии следует добавлять инкрементально; фиксированное количество 25–30 тестов не является текущим состоянием или обязательной целью. AI-агент не запускает pytest; локальную проверку выполняет Team Lead.

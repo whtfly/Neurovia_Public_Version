@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import math
 from collections import OrderedDict
 from datetime import datetime
 from threading import Lock
@@ -73,7 +74,7 @@ def _valid_user_id(value) -> bool:
 
 
 def _format_delay(seconds: float) -> str:
-    total = max(1, int(seconds + (1 if seconds % 1 else 0)))
+    total = max(1, math.ceil(seconds))
     minutes, remainder = divmod(total, 60)
     if minutes and remainder:
         return f"{minutes} мин. {remainder} сек."
@@ -584,10 +585,6 @@ class ModerationCoordinator:
             "Очистить историю": ("reset", 3),
             "🧹 Очистить историю": ("reset", 3),
             "Сбросить память": ("reset", 3),
-            "Пошутить": ("random_joke", 8),
-            "Случайная шутка": ("random_joke", 8),
-            "😄 Пошутить": ("random_joke", 8),
-            "😄 Случайная шутка": ("random_joke", 8),
             "Топ треков": ("music_action", 8),
         }
         return buttons.get(stripped)
@@ -600,7 +597,6 @@ class ModerationCoordinator:
             "music_action": 4,
             "reset": 2,
             "cancel": 4,
-            "random_joke": 5,
         }.get(category, 1)
 
     def _send_action_warning(
@@ -623,7 +619,6 @@ class ModerationCoordinator:
             "music_action": "/music, /top-10 и «Топ треков»",
             "reset": "/reset и «Очистить историю»",
             "cancel": "/cancel",
-            "random_joke": "случайной шутки",
         }
         remaining = max(0, limit - count)
         if remaining:
@@ -923,7 +918,6 @@ class ModerationCoordinator:
                 "music_action": "/music, /top-10 и «Топ треков»",
                 "reset": "/reset и «Очистить историю»",
                 "cancel": "/cancel",
-                "random_joke": "«Пошутить» и «Случайная шутка»",
                 "text": "текстовых сообщений",
                 "photo": "фотографий",
                 "voice": "голосовых сообщений",

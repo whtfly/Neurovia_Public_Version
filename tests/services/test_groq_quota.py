@@ -665,3 +665,21 @@ def test_quota_alert_claim_is_atomic_and_persistent_across_store_instances(tmp_p
     assert first.claim_alert("chat|tokens_per_minute|local", now, 60)
     assert not second.claim_alert("chat|tokens_per_minute|local", now + 30, 60)
     assert second.claim_alert("chat|tokens_per_minute|local", now + 61, 60)
+
+
+def test_from_config_registers_custom_lyrics_resolver_with_chat_fallback_limits(
+    tmp_path, monkeypatch
+):
+    import config
+
+    monkeypatch.setattr(config, "GROQ_LYRICS_RESOLVER_MODEL", "custom-lyrics-model")
+    manager = GroqQuotaManager.from_config(tmp_path / "groq-quota.sqlite3")
+
+    assert manager.limits_by_model["custom-lyrics-model"] == {
+        "rpm": config.GROQ_CHAT_RPM,
+        "rpd": config.GROQ_CHAT_RPD,
+        "tpm": config.GROQ_CHAT_TPM,
+        "tpd": config.GROQ_CHAT_TPD,
+    }
+    assert manager.limits_by_model[config.GROQ_CHAT_MODEL]["rpm"] == config.GROQ_CHAT_RPM
+    assert manager.limits_by_model[config.GROQ_CLASSIFIER_MODEL]["rpm"] == config.GROQ_CLASSIFIER_RPM

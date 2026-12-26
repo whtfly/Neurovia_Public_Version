@@ -194,9 +194,12 @@ class MusicCallbackRouter(
             )
             return
 
-        if action.startswith("reject:"):
+        if action.startswith(("reject:", "refine:")):
+            callback_kind = action.split(":", 1)[0]
             try:
-                session_raw, owner_raw = action.removeprefix("reject:").split(":", 1)
+                session_raw, owner_raw = action.removeprefix(
+                    f"{callback_kind}:"
+                ).split(":", 1)
                 session_id = int(session_raw)
                 owner_id = int(owner_raw)
             except (TypeError, ValueError):
@@ -206,7 +209,20 @@ class MusicCallbackRouter(
                 self._safe_answer_callback_query(self._bot, call.id)
                 return
             session = self._current_session(chat_id, session_id, actor_id=actor_id)
-            if session is None or session.phase != "completed":
+            valid_phases = {"audio_candidates", "completed"}
+            active_input = self._music_pending.peek_state(scope_key)
+            if (
+                session is None
+                or session.phase not in valid_phases
+                or not (
+                    session.results_message_id == call.message.message_id
+                    or (
+                        current_message_id == call.message.message_id
+                        and current_ui_state == "lyrics_page"
+                    )
+                )
+                or active_input is not None
+            ):
                 self._safe_answer_callback_query(
                     self._bot, call.id, text="Окно уточнения уже закрыто."
                 )
@@ -218,13 +234,51 @@ class MusicCallbackRouter(
                     )
                 except Exception:
                     self._logger.debug(
-                        "[MUSIC][SESSION][EXPIRED_REJECT_BUTTON_REMOVE_FAILED] chat=%s",
+                        "[MUSIC][SESSION][STALE_CLUE_BUTTON_REMOVE_FAILED] chat=%s",
                         chat_id,
                         exc_info=True,
                     )
                 return
+            previous_phase = session.phase
+            is_results_message = (
+                session.results_message_id == call.message.message_id
+            )
+            with self._sessions_lock:
+                if not is_results_message and (
+                    self._music_ui_messages.get(scope_key) != call.message.message_id
+                    or self._music_ui_states.get(scope_key) != "lyrics_page"
+                ):
+                    self._safe_answer_callback_query(
+                        self._bot, call.id, text="Окно уточнения уже закрыто."
+                    )
+                    return
+                transition_token = self._session_store.transition(
+                    chat_id,
+                    session,
+                    previous_phase,
+                    "awaiting_clue",
+                    expected_message_id=(
+                        call.message.message_id if is_results_message else None
+                    ),
+                    require_message_match=is_results_message,
+                )
+            if transition_token is None:
+                self._safe_answer_callback_query(
+                    self._bot,
+                    call.id,
+                    text="Эта выдача уже изменилась. Запусти уточнение заново.",
+                )
+                return
             self._record_user_callback(call)
-            self._remember_rejected_candidate(session)
+            if callback_kind == "reject":
+                self._remember_rejected_candidate(session)
+            self._music_pending.set(
+                scope_key,
+                "clue",
+                ttl_seconds=180,
+                sliding=False,
+                metadata={"target_session_id": session.session_id},
+            )
             self._activate_awaiting_clue(chat_id, session, send_prompt=True)
             self._safe_answer_callback_query(self._bot, call.id)
             try:
@@ -235,7 +289,63 @@ class MusicCallbackRouter(
                 )
             except Exception:
                 self._logger.debug(
-                    "[MUSIC][SESSION][REJECT_BUTTON_REMOVE_FAILED] chat=%s",
+                    "[MUSIC][SESSION][CLUE_BUTTON_REMOVE_FAILED] chat=%s",
+                    chat_id,
+                    exc_info=True,
+                )
+            return
+
+        if action.startswith("cancel_clue:"):
+            try:
+                session_raw, owner_raw = action.removeprefix(
+                    "cancel_clue:"
+                ).split(":", 1)
+                session_id = int(session_raw)
+                owner_id = int(owner_raw)
+            except (TypeError, ValueError):
+                self._safe_answer_callback_query(self._bot, call.id)
+                return
+            if owner_id != actor_id:
+                self._safe_answer_callback_query(self._bot, call.id)
+                return
+            session = self._current_session(chat_id, session_id, actor_id=actor_id)
+            mode_state = self._music_pending.peek_state(scope_key)
+            if (
+                session is None
+                or session.phase != "awaiting_clue"
+                or mode_state is None
+                or mode_state.mode != "clue"
+                or mode_state.metadata.get("target_session_id") != session.session_id
+                or session.status_message_id != call.message.message_id
+            ):
+                self._safe_answer_callback_query(
+                    self._bot, call.id, text="Окно уточнения уже закрыто."
+                )
+                return
+            claimed_state = self._music_pending.consume_state(
+                scope_key,
+                expected_session_id=mode_state.session_id,
+            )
+            if claimed_state is None:
+                self._safe_answer_callback_query(
+                    self._bot, call.id, text="Уточнение уже отменено."
+                )
+                return
+            with session.ui_lock:
+                if session.phase == "awaiting_clue":
+                    session.phase = "completed"
+                    session.awaiting_clue_expires_at = None
+                    session.status_message_id = None
+            self._safe_answer_callback_query(self._bot, call.id, text="Уточнение отменено.")
+            try:
+                self._bot.edit_message_reply_markup(
+                    chat_id=chat_id,
+                    message_id=call.message.message_id,
+                    reply_markup=None,
+                )
+            except Exception:
+                self._logger.debug(
+                    "[MUSIC][SESSION][CLUE_CANCEL_MARKUP_REMOVE_FAILED] chat=%s",
                     chat_id,
                     exc_info=True,
                 )
@@ -257,17 +367,6 @@ class MusicCallbackRouter(
             return
         if action.startswith("lyrics:page:"):
             self._handle_lyrics_page(
-                call,
-                action,
-                chat_id,
-                actor_id,
-                scope_key,
-                current_message_id,
-                current_ui_state,
-            )
-            return
-        if action.startswith("lyrics:continue:"):
-            self._handle_lyrics_continue(
                 call,
                 action,
                 chat_id,

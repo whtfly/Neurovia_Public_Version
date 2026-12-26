@@ -19,7 +19,6 @@ from dotenv import load_dotenv
 from telebot import TeleBot, types
 
 from core.process_supervisor import ProcessSupervisor
-from core.bot_status import BotStatusSync, load_bot_status_settings
 from core.single_instance import SingleInstanceLock
 from presentation.telegram_delivery import install_message_safety
 from core.command_cleanup import CommandMessageCleaner, format_actor_html
@@ -209,13 +208,6 @@ class ControlManager:
         self._wipe_lock = threading.Lock()
         self._wipe_in_progress = False
         self.shutdown_event = threading.Event()
-        self.bot_status_sync = BotStatusSync(
-            os.getenv("TELEGRAM_TOKEN"),
-            load_bot_status_settings(),
-        )
-        self._status_monitor_stop = threading.Event()
-        self._status_monitor_thread = None
-        self._unexpected_exit_reported = False
         self.bot.register_message_handler(self.request_wipe, commands=["wipe"])
         self.bot.register_message_handler(self.confirm_wipe, commands=["wipe_confirm"])
         self.bot.register_callback_query_handler(
@@ -237,64 +229,6 @@ class ControlManager:
                 "diagnostics",
             ],
         )
-
-    def start_status_monitor(self) -> bool:
-        """Start a lightweight watcher for unexpected main-process termination."""
-        if self._status_monitor_thread is not None and self._status_monitor_thread.is_alive():
-            return False
-        self._status_monitor_stop.clear()
-        thread = threading.Thread(
-            target=self._monitor_main_process,
-            name="NeuroviaMainProcessStatus",
-            daemon=True,
-        )
-        self._status_monitor_thread = thread
-        try:
-            thread.start()
-        except Exception:
-            self._status_monitor_thread = None
-            logger.warning(
-                "Could not start the main-process status monitor; "
-                "emergency bot-name synchronization is unavailable.",
-                exc_info=True,
-            )
-            return False
-        return True
-
-    def stop_status_monitor(self, timeout: float = 2.0) -> bool:
-        """Stop the process watcher without delaying controller shutdown."""
-        self._status_monitor_stop.set()
-        thread = self._status_monitor_thread
-        if thread is None:
-            return True
-        if thread is threading.current_thread():
-            return False
-        thread.join(max(0.0, timeout))
-        stopped = not thread.is_alive()
-        if stopped:
-            self._status_monitor_thread = None
-        return stopped
-
-    def _monitor_main_process(self) -> None:
-        """Apply the offline name when an expected main process disappears."""
-        while not self._status_monitor_stop.is_set():
-            try:
-                state = self.supervisor.status()
-                if state.get("running"):
-                    self._unexpected_exit_reported = False
-                elif state.get("expected_running") and not self._unexpected_exit_reported:
-                    if not self.bot_status_sync.enabled:
-                        self._unexpected_exit_reported = True
-                    else:
-                        self._unexpected_exit_reported = bool(
-                            self.bot_status_sync.sync("offline")
-                        )
-            except Exception:
-                logger.warning(
-                    "Could not inspect Neurovia process for bot status synchronization.",
-                    exc_info=True,
-                )
-            self._status_monitor_stop.wait(0.5)
 
     def _is_owner(self, message) -> bool:
         return (
@@ -1762,7 +1696,6 @@ def main() -> None:
 
         bot_identity = _initialize_control_bot(bot)
         controller.configure_commands()
-        controller.start_status_monitor()
         identity_label = (
             f"@{bot_identity.username}"
             if bot_identity.username
@@ -1774,8 +1707,6 @@ def main() -> None:
         logger.exception("Neurovia Control Manager failed.")
         raise
     finally:
-        if "controller" in locals():
-            controller.stop_status_monitor()
         if supervisor is not None:
             supervisor.close()
 

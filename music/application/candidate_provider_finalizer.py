@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import threading
 
-from music.domain.identity_matching import title_versions_compatible
 from music.application.candidate_search_dependencies import (
     CandidateProviderSearchDependencies,
+)
+from music.domain.identity_matching import title_versions_compatible
+from music.domain.metadata_sanitizer import (
+    apply_sanitized_metadata,
+    clean_artist_name,
+    parse_duration_seconds,
 )
 
 
@@ -80,10 +85,17 @@ def finalize_candidate_metadata(
                         str(metadata.get("artist") or "").strip()
                     )
             if parsed_identity:
-                item["artist"] = parsed_artist
                 item["title"] = parsed_title
-                # Parsed display-title identity is not extractor-verified metadata.
-                item["artist_verified"] = False
+                if not (
+                    item.get("artist_verified") is True
+                    and clean_artist_name(parsed_artist) is None
+                ):
+                    item["artist"] = parsed_artist
+                    # Parsed display-title identity is not extractor-verified metadata.
+                    item["artist_verified"] = False
+                else:
+                    item["raw_artist"] = item.get("artist")
+            item = apply_sanitized_metadata(item)
 
             verdict = dependencies.evaluate_candidate_identity(
                 item,
@@ -145,7 +157,7 @@ def finalize_candidate_metadata(
     # the same recording. Keep the strongest candidate once identity is known,
     # while preserving genuinely different versions and durations.
     deduplicated = []
-    seen_recordings: dict[tuple[str, str], list[tuple[str, float | None]]] = {}
+    seen_recordings: dict[tuple[str, str, str], list[tuple[str, float | None]]] = {}
     for item in combined:
         artist_key = dependencies.normalize_match_text(item.get("artist") or "")
         title = str(item.get("title") or "")
@@ -153,12 +165,11 @@ def finalize_candidate_metadata(
         if not artist_key or not title_key:
             deduplicated.append(item)
             continue
-        try:
-            duration_value = float(item.get("duration") or 0)
-            duration = duration_value if duration_value > 0 else None
-        except (TypeError, ValueError, OverflowError):
-            duration = None
-        identity = (artist_key, title_key)
+        duration = parse_duration_seconds(item.get("duration"))
+        # Metadata-resolved flat uploads that converge on one recording are
+        # duplicates; verified provider copies remain selectable alternatives.
+        source_key = str(item.get("source") or "").strip().casefold()
+        identity = (artist_key, title_key, source_key)
         previous = seen_recordings.setdefault(identity, [])
         duplicate = any(
             title_versions_compatible(title, existing_title)
@@ -174,6 +185,40 @@ def finalize_candidate_metadata(
         previous.append((title, duration))
         deduplicated.append(item)
     combined = deduplicated[:max_results]
+    if len(combined) < max_results:
+        refill_candidates = [
+            apply_sanitized_metadata(dict(item))
+            for group in grouped
+            for item in group
+            if isinstance(item, dict)
+        ]
+        for item in refill_candidates:
+            if len(combined) >= max_results:
+                break
+            artist_key = dependencies.normalize_match_text(
+                item.get("canonical_artist") or item.get("artist") or ""
+            )
+            title = str(item.get("canonical_title") or item.get("title") or "")
+            title_key = dependencies.normalize_match_text(title)
+            source_key = str(item.get("source") or "").strip().casefold()
+            if not artist_key or not title_key:
+                continue
+            duration = parse_duration_seconds(item.get("duration"))
+            identity = (artist_key, title_key, source_key)
+            previous = seen_recordings.setdefault(identity, [])
+            duplicate = any(
+                title_versions_compatible(title, existing_title)
+                and (
+                    duration is None
+                    or existing_duration is None
+                    or abs(duration - existing_duration) <= 12
+                )
+                for existing_title, existing_duration in previous
+            )
+            if duplicate:
+                continue
+            previous.append((title, duration))
+            combined.append(item)
 
     for item in combined:
         matched_artist, _separator, matched_title = str(
@@ -189,11 +234,6 @@ def finalize_candidate_metadata(
             )
         )
 
-    for group in grouped:
-        group.sort(
-            key=lambda item: item.get("ranking_score", 0.0),
-            reverse=True,
-        )
     if cancel_event.is_set():
         return None
     return combined

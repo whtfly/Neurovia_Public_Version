@@ -17,6 +17,7 @@ def read_primary_provider(
     execution: Any,
     dependencies: Any,
     query: str,
+    deadline_seconds: float | None = None,
 ) -> tuple[list[dict], Any, bool]:
     """Read one primary provider future and normalize timeout/error outcomes."""
     if completed:
@@ -46,7 +47,11 @@ def read_primary_provider(
         "[MUSIC][SOURCE][%s][TIMEOUT] query_len=%s deadline=%ss",
         provider.upper(),
         len(query),
-        dependencies.provider_search_timeout + dependencies.provider_search_grace,
+        (
+            deadline_seconds
+            if deadline_seconds is not None
+            else dependencies.provider_search_timeout + dependencies.provider_search_grace
+        ),
     )
     return [], outcome, True
 

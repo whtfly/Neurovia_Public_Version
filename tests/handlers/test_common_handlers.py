@@ -346,7 +346,7 @@ def test_transferred_music_lease_is_not_released_twice_after_callback_error(
     assert guard._global_in_flight == 0
 
 
-def test_log_incoming_records_metadata_without_user_content(monkeypatch):
+def test_log_incoming_records_metadata_without_content_by_default(monkeypatch):
     recorded_users = []
 
     class FakeMetrics:
@@ -374,6 +374,52 @@ def test_log_incoming_records_metadata_without_user_content(monkeypatch):
     assert "СЕКРЕТНЫЙ ПОЛЬЗОВАТЕЛЬСКИЙ ТЕКСТ" not in event
     assert "@alice" not in event
     assert recorded_users == [123]
+
+
+def test_log_incoming_records_explicit_text_content(monkeypatch):
+    class FakeMetrics:
+        def record_user_request(self, _user_id):
+            return None
+
+    monkeypatch.setattr(common, "get_runtime_metrics", lambda: FakeMetrics())
+    message = SimpleNamespace(
+        from_user=SimpleNamespace(id=123),
+        chat=SimpleNamespace(id=456),
+        message_id=789,
+        date=None,
+        text="кишлак - кошка",
+    )
+
+    event = common.log_incoming(
+        message,
+        message_content_override=message.text,
+    )
+
+    assert event == (
+        'IN | chat=456 | user_id=123 | msg=789 | type=text | text="кишлак - кошка"'
+    )
+
+
+def test_log_incoming_bounds_explicit_text_content(monkeypatch):
+    class FakeMetrics:
+        def record_user_request(self, _user_id):
+            return None
+
+    monkeypatch.setattr(common, "get_runtime_metrics", lambda: FakeMetrics())
+    message = SimpleNamespace(
+        from_user=SimpleNamespace(id=123),
+        chat=SimpleNamespace(id=456),
+        message_id=790,
+        date=None,
+        text="x" * 1200,
+    )
+
+    event = common.log_incoming(
+        message,
+        message_content_override=message.text,
+    )
+
+    assert len(event.split('text="', 1)[1][:-1]) == 1000
 
 
 def test_log_incoming_does_not_record_media_caption_or_sticker_emoji(monkeypatch):

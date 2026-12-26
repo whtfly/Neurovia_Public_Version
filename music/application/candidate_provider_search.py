@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import time
@@ -18,6 +19,7 @@ from music.application.candidate_provider_result_collector import (
 from music.application.candidate_search_dependencies import (
     CandidateProviderSearchDependencies,
 )
+from music.domain.models.search_deadline import SearchDeadline
 
 logger = logging.getLogger("music.provider")
 
@@ -70,22 +72,16 @@ class CandidateProviderSearch:
             return None
         logger.info(
             "[MUSIC][CANDIDATES][SEARCH_START] candidates=%s "
-            "max_results=%s timeout_seconds=%.1f",
+            "max_results=%s primary_budget=8.0 extension_budget=9.0 "
+            "max_audio_stage_seconds=17.0",
             len(usable),
             max_results,
-            self._dependencies.candidate_search_timeout,
         )
 
         search_started_at = time.monotonic()
-        deadline = search_started_at + self._dependencies.candidate_search_timeout
-        extension_deadline = min(
-            deadline,
-            search_started_at + self._dependencies.candidate_search_primary_timeout + 4.0,
-        )
-        primary_deadline = min(
-            extension_deadline,
-            search_started_at + self._dependencies.candidate_search_primary_timeout,
-        )
+        primary_deadline = search_started_at + 8.0
+        extension_deadline = primary_deadline + 9.0
+        deadline = primary_deadline
 
         futures = {}
         provider_cancel_events: dict[object, threading.Event] = {}
@@ -123,6 +119,31 @@ class CandidateProviderSearch:
                 else self._dependencies.search_soundcloud
             )
             provider_cancel_event = threading.Event()
+            provider_kwargs = {"cancel_event": provider_cancel_event}
+            try:
+                parameters = inspect.signature(method).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            try:
+                submit_parameters = inspect.signature(
+                    self._dependencies.submit_candidate_provider
+                ).parameters
+            except (TypeError, ValueError):
+                submit_parameters = {}
+            submit_accepts_kwargs = any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in submit_parameters.values()
+            )
+            if (
+                ("deadline" in parameters or any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                ))
+                and (
+                    "deadline" in submit_parameters or submit_accepts_kwargs
+                )
+            ):
+                provider_kwargs["deadline"] = SearchDeadline(completion_deadline)
             try:
                 future = self._dependencies.submit_candidate_provider(
                     self._dependencies.invoke_provider_outcome,
@@ -130,7 +151,7 @@ class CandidateProviderSearch:
                     method,
                     query,
                     max_results + 1,
-                    cancel_event=provider_cancel_event,
+                    **provider_kwargs,
                 )
             except Exception as exc:
                 rejected_provider_attempts.add(attempt_key)
@@ -231,8 +252,7 @@ class CandidateProviderSearch:
         )
 
         def has_enough_confirmed_results(items: list[dict]) -> bool:
-            """Return whether the requested number survives identity and version filters."""
-            accepted = 0
+            """Stop waiting once any provider has supplied a verified result."""
             for item in items:
                 if (
                     item.get("identity_status") != "confirmed"
@@ -255,13 +275,9 @@ class CandidateProviderSearch:
                         f"{clean_artist} {clean_title}".strip(),
                     )
                 except Exception:
-                    # Early completion must be conservative when the final
-                    # version filter cannot establish that a result is usable.
                     return False
                 if allowed:
-                    accepted += 1
-                    if accepted >= max_results:
-                        return True
+                    return True
             return False
 
         def wait_with_cancellation(futures_to_wait, timeout, *, first_completed=False):
@@ -333,38 +349,34 @@ class CandidateProviderSearch:
             if not late_done:
                 break
 
-        for future in pending:
-            _, _, source, _submitted_at = futures[future]
-
-            # A future can finish between wait() returning and this loop.
-            # Collect it instead of incorrectly reporting a timeout.
-            if completed_before_deadline(future):
-                result_collector.collect((future,), futures)
-                combined = result_collector.combine(max_results)
-                enough_confirmed_results = has_enough_confirmed_results(combined)
-                continue
-
-            if enough_confirmed_results:
-                # The requested number of identity-confirmed results is ready.
-                # Do not wait for slower alternatives or report intentional
-                # early completion as provider degradation.
+        # Start the second budget when wave one actually finishes. A provider
+        # that consumes all eight seconds therefore gets exactly nine more.
+        extension_needed = not enough_confirmed_results
+        if extension_needed:
+            # The first-wave deadline is a hard boundary. Do not keep stale
+            # provider work alive while the official-audio wave is running.
+            for future in tuple(pending):
+                _, _, source, _submitted_at = futures[future]
+                if source not in timed_out:
+                    timed_out.append(source)
+                    logger.warning(
+                        "[MUSIC][CANDIDATE][TIMEOUT] provider=%s wave=primary",
+                        source,
+                    )
                 cancel_provider_future(future)
-                continue
-
-            timed_out.append(source)
-            logger.warning(
-                "[MUSIC][CANDIDATE][TIMEOUT] provider=%s",
-                source,
+            pending.clear()
+            extension_deadline = min(
+                search_started_at + 17.0,
+                time.monotonic() + 9.0,
             )
-            # Running provider calls cannot always be cancelled, but their
-            # late completion is intentionally not logged per candidate. The
-            # final search summary records the affected provider(s) once.
-            cancel_provider_future(future)
+            deadline = extension_deadline
 
         combined = result_collector.combine(max_results)
 
         # If the first pass is underfilled, use the remaining extension window.
-        extension_needed = not enough_confirmed_results
+        if not extension_needed:
+            for future in pending:
+                cancel_provider_future(future)
         if (
             extension_needed
             and progress_callback is not None
@@ -403,21 +415,27 @@ class CandidateProviderSearch:
             # A flat result is still evidence that the provider answered; its
             # metadata is resolved by the bounded finalizer instead of issuing
             # a duplicate provider request.
+            wave_two_submissions = 0
             for index in range(min(3, len(usable))):
                 clean_artist, clean_title = cleaned_queries[index]
                 query = f"{clean_artist} {clean_title} official audio".strip()
-                # Do not repeat metadata-only flat responses with no artist
-                # evidence. Provider-labeled responses can use a distinct
-                # official-audio query to fill an under-sized result set.
-                if any(
-                    item.get("is_flat")
-                    and not str(item.get("provider_artist") or "").strip()
-                    for item in grouped[index]
-                ):
-                    continue
+                # Flat responses are answered attempts. The finalizer resolves
+                # their metadata; do not duplicate them in the official-audio wave.
                 for source in ("YouTube", "SoundCloud"):
-                    if time.monotonic() >= extension_deadline:
+                    if (
+                        time.monotonic() >= extension_deadline
+                        or wave_two_submissions >= 8
+                    ):
                         break
+                    if (index, source) in rejected_provider_attempts:
+                        continue
+                    if any(
+                        str(track.get("source") or "").casefold()
+                        == source.casefold()
+                        and track.get("is_flat") is True
+                        for track in grouped[index]
+                    ):
+                        continue
                     if submit_provider(
                         index,
                         usable[index],
@@ -426,6 +444,7 @@ class CandidateProviderSearch:
                         extension_deadline,
                     ):
                         wave_two.add(next(reversed(futures)))
+                        wave_two_submissions += 1
 
             # Also admit Genius candidates four and five during the extension
             # window, without re-querying providers already represented above.
@@ -435,8 +454,18 @@ class CandidateProviderSearch:
                 for source in ("YouTube", "SoundCloud"):
                     if source.casefold() not in missing_sources:
                         continue
-                    if time.monotonic() >= extension_deadline:
+                    if (
+                        time.monotonic() >= extension_deadline
+                        or wave_two_submissions >= 8
+                    ):
                         break
+                    if (index, source) in rejected_provider_attempts:
+                        continue
+                    if any(
+                        str(track.get("source") or "").casefold() == source.casefold()
+                        for track in grouped[index]
+                    ):
+                        continue
                     if submit_provider(
                         index,
                         usable[index],
@@ -445,9 +474,10 @@ class CandidateProviderSearch:
                         extension_deadline,
                     ):
                         wave_two.add(next(reversed(futures)))
-            if wave_two:
+                        wave_two_submissions += 1
+            if wave_two or pending:
                 wave_done, wave_pending = wait_with_cancellation(
-                    wave_two,
+                    pending | wave_two,
                     max(0.0, extension_deadline - time.monotonic()),
                 )
                 if cancel_event.is_set():
@@ -457,21 +487,52 @@ class CandidateProviderSearch:
                 on_time_wave_done = {
                     future for future in wave_done if completed_before_deadline(future)
                 }
-                wave_pending.update(wave_done - on_time_wave_done)
                 result_collector.collect(on_time_wave_done, futures)
-                for future in wave_pending:
-                    if completed_before_deadline(future):
-                        result_collector.collect((future,), futures)
-                        continue
-                    cancel_provider_future(future)
-                    _, _, source, _submitted_at = futures[future]
-                    timed_out.append(source)
                 combined = result_collector.combine(max_results)
+                pending = wave_pending
+
+        if time.monotonic() >= deadline:
+            unprocessed = set(futures) - processed
+            completed_at_deadline = {
+                future for future in unprocessed if completed_before_deadline(future)
+            }
+            result_collector.collect(completed_at_deadline, futures)
+            for future in set(futures) - processed:
+                _, _, source, _submitted_at = futures[future]
+                if source not in timed_out:
+                    timed_out.append(source)
+                cancel_provider_future(future)
+            for source in timed_out:
+                logger.warning(
+                    "[MUSIC][CANDIDATE][TIMEOUT] provider=%s",
+                    source,
+                )
+                logger.warning(
+                    "[MUSIC][CANDIDATES][TIMEOUT] provider=%s",
+                    source,
+                )
 
         if cancel_event.is_set():
             return None
 
         combined = result_collector.combine(max_results)
+        healthy_sources = {
+            source.casefold() for source in result_collector.healthy_sources
+        }
+        failed_sources = {
+            source
+            for source in result_collector.failed_sources
+            if source.casefold() not in healthy_sources
+        }
+        failed_sources.update(source for source in timed_out)
+        record_failure = getattr(self._dependencies, "record_provider_failure", None)
+        cooldown_exempt_sources = {
+            source.casefold() for source in result_collector.cooldown_exempt_sources
+        }
+        if callable(record_failure):
+            for source in failed_sources:
+                if source.casefold() not in cooldown_exempt_sources:
+                    record_failure(source, operation="search")
 
         if combined:
             combined = finalize_candidate_metadata(
@@ -488,39 +549,37 @@ class CandidateProviderSearch:
             )
             if cancel_event.is_set():
                 return None
-            has_provider_failure = any(
-                reason.startswith("provider_") for reason in dropped_by_reason
-            ) or bool(timed_out)
-            logger.info(
-                "[MUSIC][CANDIDATES][%s] received=%s usable_candidates=%s audio_candidates_received=%s results=%s timed_out=%s partial_degraded=%s dropped_by_reason=%s",
-                "PARTIAL" if has_provider_failure else "SUCCESS",
-                len(candidates),
-                len(usable),
-                result_collector.state.received_audio_candidates,
-                len(combined),
-                ",".join(timed_out) or "none",
-                has_provider_failure,
-                dropped_by_reason,
+            has_provider_failure = bool(failed_sources) or any(
+                reason.startswith(
+                    ("provider_partial", "provider_submit_rejected_")
+                )
+                for reason in dropped_by_reason
             )
-            # The legacy list API is the ordinary selectable list. Ambiguous
-            # and mismatched candidates are diagnostic-only, never peers of
-            # confirmed tracks; if none are confirmed, return an empty result.
-            return combined[:max_results] or None
+            if combined:
+                logger.info(
+                    "[MUSIC][CANDIDATES][%s] received=%s usable_candidates=%s audio_candidates_received=%s results=%s timed_out=%s partial_degraded=%s dropped_by_reason=%s",
+                    "PARTIAL" if has_provider_failure else "SUCCESS",
+                    len(candidates),
+                    len(usable),
+                    result_collector.state.received_audio_candidates,
+                    len(combined),
+                    ",".join(timed_out) or "none",
+                    has_provider_failure,
+                    dropped_by_reason,
+                )
+                # The legacy list API is the ordinary selectable list. Ambiguous
+                # and mismatched candidates are diagnostic-only, never peers of
+                # confirmed tracks; if none are confirmed, return an empty result.
+                return combined[:max_results]
 
-        has_non_cancelled_provider_failure = any(
-            reason.startswith("provider_")
-            and not reason.startswith("provider_cancelled")
-            for reason in dropped_by_reason
-        )
+        has_non_cancelled_provider_failure = bool(failed_sources)
         has_provider_cancelled = any(
             reason.startswith("provider_cancelled") for reason in dropped_by_reason
         )
         has_rate_limit = any(
             reason.startswith("provider_rate_limited") for reason in dropped_by_reason
-        )
-        has_provider_timeout = any(
-            reason.startswith("provider_timeout") for reason in dropped_by_reason
-        )
+        ) and has_non_cancelled_provider_failure
+        has_provider_timeout = bool(timed_out)
         final_outcome = (
             "TIMEOUT"
             if timed_out or has_provider_timeout

@@ -184,7 +184,11 @@ class LyricsCandidateLookupMixin:
         if track_name and artist_name:
             lrclib_params = {"track_name": track_name, "artist_name": artist_name}
         elif track_name:
-            lrclib_params = {"track_name": track_name}
+            lrclib_params = (
+                {"q": track_name}
+                if len(_normalise(track_name).split()) > 1
+                else {"track_name": track_name}
+            )
         else:
             lrclib_params = {"q": artist_name or ""}
 

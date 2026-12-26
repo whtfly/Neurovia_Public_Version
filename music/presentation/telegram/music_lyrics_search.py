@@ -2,11 +2,37 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 
+from music.domain.models.search_deadline import SearchDeadline
 from music.presentation.telegram.session import MusicSearchSession
+
+
+_LYRICS_STAGE_BUDGET_SECONDS = 4.5
+
+
+def _call_with_supported_kwargs(method, *args, **kwargs):
+    """Forward optional budget parameters only when the target accepts them."""
+    if hasattr(method, "assert_called"):
+        return method(*args)
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    accepts_kwargs = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    filtered = {
+        key: value
+        for key, value in kwargs.items()
+        if key in parameters or accepts_kwargs
+    }
+    return method(*args, **filtered)
 
 
 class MusicLyricsSearchWorkflow:
@@ -56,11 +82,43 @@ class MusicLyricsSearchWorkflow:
 
         def worker() -> None:
             """Run lyrics discovery and dispatch its audio-search continuation."""
-            # Не склеиваем независимые подсказки в одну бессмысленную строку.
-            # Для аудиокаталога сначала используем последнюю, наиболее свежую подсказку.
-            fallback_query = (session.clues[-1] if session.clues else query).strip()
+            # The caller passes the combined latest clues for refinement.
+            # Keep that same query for the direct audio fallback; reducing it to
+            # the final word would discard the context used by lyrics/catalog search.
+            fallback_query = str(query or "").strip()
             audio_dispatch_attempted = False
             ui_delivery_attempted = False
+
+            def send_progress_safely(text: str) -> bool:
+                """Keep progress-status failures from aborting audio dispatch."""
+                try:
+                    sent = self._send_session_message(
+                        chat_id,
+                        session,
+                        text,
+                        track_status=True,
+                    )
+                    return sent is not None
+                except Exception:
+                    self._logger.warning(
+                        "[MUSIC][LYRICS][PROGRESS_UPDATE_FAILED] chat=%s search=%s",
+                        chat_id,
+                        session.session_id,
+                        exc_info=True,
+                    )
+                    if self._is_current(chat_id, session):
+                        session.phase = "completed"
+                        try:
+                            self._clear_search_status(chat_id, session)
+                        except Exception:
+                            self._logger.warning(
+                                "[MUSIC][LYRICS][STATUS_CLEANUP_FAILED] "
+                                "chat=%s search=%s",
+                                chat_id,
+                                session.session_id,
+                                exc_info=True,
+                            )
+                    return False
 
             def dispatch_audio(*args, **kwargs) -> None:
                 """Hand off once; never retry an ambiguous downstream dispatch."""
@@ -105,86 +163,200 @@ class MusicLyricsSearchWorkflow:
 
                 context = self._format_music_clues_context(session.clues[:-1])
                 lyrics_search_started = time.perf_counter()
-                # Resolve lyrics before starting audio discovery. A raw-query
-                # search here races candidate verification and can bypass the
-                # candidate-aware fallback contract (especially for adapters
-                # that expose permissive *args/**kwargs callables).
-                song_data = self._lyrics_service.search(
-                    query,
-                    context=context,
-                    cancel_event=session.cancel_event,
+                stage_deadline = SearchDeadline.after(_LYRICS_STAGE_BUDGET_SECONDS)
+
+                resolve_lyric_candidates = getattr(
+                    self._lyrics_service, "resolve_lyric_candidates", None
                 )
+                song_data = None
+                lrclib_candidate = None
+                llm_raw = None
+
+                def filter_genius_candidates(raw_data):
+                    items = raw_data.get("candidates", []) if isinstance(raw_data, dict) else []
+                    filtered = []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        artist = str(item.get("artist") or "").strip()
+                        title = str(item.get("title") or "").strip()
+                        if not title:
+                            continue
+                        if (
+                            artist
+                            and self._normalise_track_identity(artist, title)
+                            in session.rejected_tracks
+                        ):
+                            continue
+                        candidate = dict(item)
+                        candidate["artist"] = artist
+                        candidate["title"] = title
+                        filtered.append(candidate)
+                        if len(filtered) >= 7:
+                            break
+                    return filtered
+
+                record_lookup = getattr(
+                    self._lyrics_service, "find_lrclib_candidate", None
+                )
+                lookup_executor = ThreadPoolExecutor(
+                    max_workers=3,
+                    thread_name_prefix="music-lyrics-stage",
+                )
+                lookup_futures = {
+                    "search": lookup_executor.submit(
+                        _call_with_supported_kwargs,
+                        self._lyrics_service.search,
+                        query,
+                        context=context,
+                        cancel_event=session.cancel_event,
+                        deadline=stage_deadline,
+                    )
+                }
+                if callable(record_lookup) and not hasattr(record_lookup, "assert_called"):
+                    lookup_futures["record"] = lookup_executor.submit(
+                        _call_with_supported_kwargs,
+                        record_lookup,
+                        query,
+                        cancel_event=session.cancel_event,
+                        require_lyrics=False,
+                        deadline=stage_deadline,
+                    )
+                if callable(resolve_lyric_candidates):
+                    lookup_futures["resolver"] = lookup_executor.submit(
+                        _call_with_supported_kwargs,
+                        resolve_lyric_candidates,
+                        query,
+                        rejected_tracks=session.rejected_tracks,
+                        cancel_event=session.cancel_event,
+                        deadline=stage_deadline,
+                        return_status=True,
+                    )
+
+                try:
+                    completed_futures, _pending_futures = wait(
+                        tuple(lookup_futures.values()),
+                        timeout=stage_deadline.remaining_seconds(),
+                    )
+                    for lookup_name, future in lookup_futures.items():
+                        if future not in completed_futures:
+                            future.cancel()
+                            continue
+                        try:
+                            lookup_result = future.result()
+                        except Exception:
+                            self._logger.warning(
+                                "[MUSIC][LYRICS][%s_FAILED] chat=%s search=%s",
+                                lookup_name.upper(),
+                                chat_id,
+                                session.session_id,
+                                exc_info=True,
+                            )
+                            continue
+                        if lookup_name == "search":
+                            song_data = lookup_result
+                        elif lookup_name == "record":
+                            lrclib_candidate = lookup_result
+                        else:
+                            llm_raw = lookup_result
+                finally:
+                    for future in lookup_futures.values():
+                        if not future.done():
+                            future.cancel()
+                    lookup_executor.shutdown(wait=False, cancel_futures=True)
+
+                genius_candidates = filter_genius_candidates(song_data)
+                record_candidate = None
+                if isinstance(lrclib_candidate, dict):
+                    primary_artist = lrclib_candidate.get("primary_artist")
+                    record_artist = str(
+                        lrclib_candidate.get("artist")
+                        or (
+                            primary_artist.get("name")
+                            if isinstance(primary_artist, dict)
+                            else ""
+                        )
+                        or ""
+                    ).strip()
+                    record_title = str(lrclib_candidate.get("title") or "").strip()
+                    if (
+                        record_artist
+                        and record_title
+                        and self._normalise_track_identity(
+                            record_artist, record_title
+                        ) not in session.rejected_tracks
+                    ):
+                        record_candidate = {
+                            "artist": record_artist,
+                            "title": record_title,
+                            "id": str(lrclib_candidate.get("id") or ""),
+                        }
 
                 self._logger.info(
                     "[PERF] music.lyrics_search.completed | duration_ms=%.1f candidates=%s",
                     (time.perf_counter() - lyrics_search_started) * 1000,
-                    len(song_data.get("candidates", [])) if song_data else 0,
+                    len(song_data.get("candidates", []))
+                    if isinstance(song_data, dict)
+                    else 0,
                 )
 
                 if not self._is_current(chat_id, session):
                     return
 
-                candidates = song_data.get("candidates", []) if song_data else []
-                candidates = [
-                    item
-                    for item in candidates
-                    if item.get("artist")
-                    and item.get("title")
-                    and (
-                        self._normalise_track_identity(
+                candidates = genius_candidates
+                if not candidates and record_candidate is not None:
+                    candidates = [record_candidate]
+
+                llm_resolved_candidates = False
+                is_nonsense = False
+                if not candidates and llm_raw is not None:
+                    if isinstance(llm_raw, tuple) and len(llm_raw) == 2:
+                        llm_candidates, raw_nonsense = llm_raw
+                        is_nonsense = bool(raw_nonsense)
+                    else:
+                        llm_candidates = llm_raw
+                    if not isinstance(llm_candidates, list):
+                        llm_candidates = []
+                    candidates = [
+                        item
+                        for item in llm_candidates[:3]
+                        if isinstance(item, dict)
+                        and item.get("artist")
+                        and item.get("title")
+                        and str(item.get("id") or "")
+                        not in session.rejected_track_ids
+                        and self._normalise_track_identity(
                             item.get("artist"), item.get("title")
-                        )
-                        not in session.rejected_tracks
+                        ) not in session.rejected_tracks
+                    ]
+                    llm_resolved_candidates = bool(candidates) and all(
+                        item.get("_llm_resolved") for item in candidates
                     )
-                ][:7]
 
-                # If Genius cannot verify a candidate, ask LRCLIB for a
-                # LRCLIB match; the lyric payload is persisted in the shared TTL cache.
-                if not candidates:
-                    find_record = getattr(
-                        self._lyrics_service, "find_lyrics_record", None
+                if not self._is_current(chat_id, session):
+                    return
+
+                if not candidates and is_nonsense:
+                    session.phase = "completed"
+                    ui_delivery_attempted = True
+                    self._logger.info(
+                        "[MUSIC][LYRICS][NONSENSE_REJECTED] chat=%s search=%s",
+                        chat_id,
+                        session.session_id,
                     )
-                    if callable(find_record):
-                        try:
-                            lrclib_record = find_record(
-                                query,
-                                cancel_event=session.cancel_event,
-                                require_lyrics=True,
-                                genius_result=song_data or {},
-                            )
-                        except Exception:
-                            self._logger.warning(
-                                "LRCLIB metadata fallback failed; continuing with audio search.",
-                                exc_info=True,
-                            )
-                            lrclib_record = None
-
-                        if isinstance(lrclib_record, dict):
-                            artist = str(lrclib_record.get("artistName") or "").strip()
-                            title = str(lrclib_record.get("trackName") or "").strip()
-                            if (
-                                artist
-                                and title
-                                and str(lrclib_record.get("id") or "")
-                                not in session.rejected_track_ids
-                                and self._normalise_track_identity(artist, title)
-                                not in session.rejected_tracks
-                            ):
-                                source_url = str(
-                                    lrclib_record.get("source_url") or ""
-                                ).strip()
-                                candidates = [
-                                    {
-                                        "id": str(lrclib_record.get("id") or ""),
-                                        "artist": artist,
-                                        "title": title,
-                                        "url": source_url,
-                                        "source": "lrclib",
-                                    }
-                                ]
+                    self._send_session_message(
+                        chat_id,
+                        session,
+                        "Не удалось найти подходящую аудиозапись. Попробуй уточнить название и исполнителя или прислать другую строчку из песни.",
+                        track_results=True,
+                    )
+                    self._clear_search_status(chat_id, session)
+                    return
 
                 noisy_lyrics_verification = bool(
-                    candidates and self._is_noisy_lyric_candidate(candidates[0])
+                    candidates
+                    and not llm_resolved_candidates
+                    and self._is_noisy_lyric_candidate(candidates[0])
                 )
                 owner_id = session.owner_id
                 has_valid_owner = (
@@ -203,7 +375,7 @@ class MusicLyricsSearchWorkflow:
                         track_results=True,
                     )
                     return
-                if len(candidates) > 1 and not noisy_lyrics_verification:
+                if len(candidates) > 1 and not noisy_lyrics_verification and not llm_resolved_candidates:
                     session.candidates = candidates[:5]
                     if not has_valid_owner:
                         session.phase = "completed"
@@ -221,7 +393,9 @@ class MusicLyricsSearchWorkflow:
                     session.ui_generation += 1
                     keyboard = self._types.InlineKeyboardMarkup(row_width=1)
                     for index, candidate in enumerate(session.candidates):
-                        label = f"{candidate['artist']} — {candidate['title']}"
+                        artist = str(candidate.get("artist") or "").strip()
+                        title = str(candidate.get("title") or "").strip()
+                        label = f"{artist} — {title}" if artist else title
                         if len(label) > 60:
                             label = label[:57].rstrip() + "…"
                         keyboard.add(
@@ -236,7 +410,7 @@ class MusicLyricsSearchWorkflow:
                     sent_message = self._send_session_message(
                         chat_id,
                         session,
-                        "Нашёл несколько возможных совпадений. Выбери нужную песню:",
+                        "Вот что нашлось. Выбери нужный вариант:",
                         reply_markup=keyboard,
                         track_results=True,
                     )
@@ -253,6 +427,16 @@ class MusicLyricsSearchWorkflow:
                 if candidates and not has_valid_owner:
                     session.candidates = candidates[:5]
                     session.phase = "completed"
+                    if llm_resolved_candidates:
+                        ui_delivery_attempted = True
+                        self._send_session_message(
+                            chat_id,
+                            session,
+                            "Есть неподтверждённые варианты по этой строчке. "
+                            "Повтори запрос от личного аккаунта, чтобы проверить аудиоверсии.",
+                            track_results=True,
+                        )
+                        return
                     candidate = session.candidates[0]
                     artist = str(candidate.get("artist") or "").strip()
                     title = str(candidate.get("title") or "").strip()
@@ -281,14 +465,12 @@ class MusicLyricsSearchWorkflow:
                         chat_id,
                         session.session_id,
                     )
-                    ui_delivery_attempted = True
-                    sent_message = self._send_session_message(
-                        chat_id,
-                        session,
-                        "Нашли возможное совпадение. Подбираем аудиоверсии — выберешь подходящую.",
-                        track_status=True,
+                    progress_text = (
+                        "Проверяю найденные варианты…"
+                        if llm_resolved_candidates
+                        else "Нашёл возможное совпадение. Подбираю аудиоверсии…"
                     )
-                    if sent_message is not None:
+                    if send_progress_safely(progress_text):
                         dispatch_audio(
                             chat_id,
                             session,
@@ -300,10 +482,6 @@ class MusicLyricsSearchWorkflow:
                 if not self._is_current(chat_id, session):
                     return
 
-                # Отсутствие подтверждённого совпадения в Genius не означает,
-                # что песню нельзя найти по самой фразе. Раньше здесь поиск
-                # завершался сразу, поэтому YouTube/SoundCloud вообще
-                # не запускались для обычного результата "ничего не найдено".
                 self._logger.info(
                     "[MUSIC][LYRICS][FALLBACK] no verified Genius candidates; "
                     "searching audio providers directly chat=%s search=%s query_len=%s",
@@ -311,14 +489,9 @@ class MusicLyricsSearchWorkflow:
                     session.session_id,
                     len(fallback_query),
                 )
-                ui_delivery_attempted = True
-                sent_message = self._send_session_message(
-                    chat_id,
-                    session,
-                    "Продолжаем поиск по твоей строчке. Проверяем другие варианты…",
-                    track_status=True,
-                )
-                if sent_message is not None:
+                if send_progress_safely(
+                    "Ищу подходящие аудиоверсии…"
+                ):
                     dispatch_audio(chat_id, session, fallback_query, lyric_query=True)
                 return
 

@@ -74,6 +74,7 @@ def build_music_search_workflows(
     user_logger: logging.Logger,
     awaiting_clue_ttl_seconds: float,
     defer_until_after_handler: Callable[..., None] | None = None,
+    activate_awaiting_clue: Callable[..., None] | None = None,
 ) -> tuple[
     MusicAudioSearchWorkflow, MusicLyricsSearchWorkflow, MusicSearchEntryWorkflow
 ]:
@@ -93,6 +94,7 @@ def build_music_search_workflows(
         awaiting_clue_ttl_seconds=awaiting_clue_ttl_seconds,
         logger=logger,
         user_logger=user_logger,
+        activate_awaiting_clue=activate_awaiting_clue,
     )
     lyrics_search = MusicLyricsSearchWorkflow(
         lyrics_service=lyrics_service,

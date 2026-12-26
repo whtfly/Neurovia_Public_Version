@@ -25,10 +25,10 @@ def test_unrelated_music_mention_does_not_start_a_search():
     assert RoleRouter.resolve("Скинь его") == "friend"
 
 
-def test_clear_specialist_intents_are_routed_without_an_llm_call():
-    assert RoleRouter.resolve("Реши квадратное уравнение") == "math_tutor"
-    assert RoleRouter.resolve("Помоги исправить Python-код") == "coder"
-    assert RoleRouter.resolve("Переведи это на английский") == "translator"
+def test_non_music_requests_use_the_general_conversational_role():
+    assert RoleRouter.resolve("Реши квадратное уравнение") == "friend"
+    assert RoleRouter.resolve("Помоги исправить Python-код") == "friend"
+    assert RoleRouter.resolve("Переведи это на английский") == "friend"
 
 
 def test_ambiguous_short_message_uses_conversational_role():
@@ -36,21 +36,13 @@ def test_ambiguous_short_message_uses_conversational_role():
     assert RoleRouter.resolve("кайф") == "friend"
 
 
-def test_lyric_continuation_is_sent_to_search_not_generated():
-    assert RoleRouter.resolve("ЛЮБЛЮ моксву но заебали продолжи") == "music_downloader"
-    assert RoleRouter.is_music_lookup_request("Продолжи эту строчку")
-    assert not RoleRouter.is_music_lookup_request("Ахах, классная песня")
+def test_removed_song_continuation_and_songwriting_use_general_role():
+    assert RoleRouter.resolve("Продолжи эту строчку") == "friend"
+    assert RoleRouter.resolve("Сочини оригинальную песню про ночь") == "friend"
 
 
-def test_original_songwriting_uses_singer_role():
-    assert RoleRouter.resolve("Сочини оригинальную песню про ночь") == "singer"
-
-
-def test_non_music_continuation_keeps_its_specialist_route():
-    assert (
-        RoleRouter.resolve("Продолжи объяснение по математике, пожалуйста")
-        == "math_tutor"
-    )
+def test_non_music_followup_uses_the_general_role():
+    assert RoleRouter.resolve("Продолжи объяснение по математике, пожалуйста") == "friend"
     assert RoleRouter.resolve("Ну и что дальше по сюжету?") == "friend"
 
 

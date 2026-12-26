@@ -7,7 +7,7 @@ import config
 
 def test_compact_context_and_response_defaults_respect_environment_overrides():
     assert config.MAX_HISTORY_CONTEXT_MESSAGES == int(
-        os.getenv("MAX_HISTORY_CONTEXT_MESSAGES", "6")
+        os.getenv("MAX_HISTORY_CONTEXT_MESSAGES", "8")
     )
     assert config.MAX_HISTORY_CONTEXT_CHARS == int(
         os.getenv("MAX_HISTORY_CONTEXT_CHARS", "2400")

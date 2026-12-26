@@ -8,6 +8,7 @@ import threading
 from music.application.candidate_search_dependencies import (
     CandidateProviderSearchDependencies,
 )
+from music.domain.metadata_sanitizer import clean_artist_name
 
 logger = logging.getLogger("music.provider")
 
@@ -60,6 +61,27 @@ def process_provider_tracks(
             parsed_artist = identity_track.get("artist")
             parsed_title = identity_track.get("title")
             query = f"{clean_artist} {clean_title}"
+            uploader_artist = next(
+                (
+                    cleaned
+                    for value in (
+                        identity_track.get("uploader"),
+                        identity_track.get("creator"),
+                        identity_track.get("channel"),
+                    )
+                    if (cleaned := clean_artist_name(value))
+                ),
+                None,
+            )
+            if (
+                not identity_track.get("artist")
+                and uploader_artist
+                and dependencies.normalize_match_text(uploader_artist)
+                == dependencies.normalize_match_text(clean_artist)
+            ):
+                identity_track["artist"] = uploader_artist
+                identity_track["artist_verified"] = True
+                identity_track["uploader_artist_match"] = True
 
             # Provider collection must stay CPU-only. Reuse an existing metadata
             # cache entry if supplied, but defer new network work to the bounded
@@ -90,13 +112,21 @@ def process_provider_tracks(
             # Preserve resolved flat-state to avoid a duplicate metadata fetch.
             # is_flat records whether full metadata extraction succeeded;
             # artist_verified independently records trustworthy artist evidence.
-            item["is_flat"] = bool(identity_track.get("is_flat", True))
+            provider_artist = clean_artist_name(track.get("artist"))
+            is_flat = identity_track.get("is_flat")
+            if is_flat is None:
+                is_flat = not bool(
+                    provider_artist or identity_track.get("uploader_artist_match")
+                )
+            item["is_flat"] = bool(is_flat)
             artist_verified = identity_track.get("artist_verified")
             if artist_verified is None:
-                artist_verified = (
+                artist_verified = bool(provider_artist) or (
                     bool(identity_track.get("artist")) and not parsed_provider_title
                 )
             item["artist_verified"] = bool(artist_verified)
+            if identity_track.get("uploader_artist_match"):
+                item["uploader_artist_match"] = True
             # yt-dlp's uploader/channel is not the recording artist. Some
             # legacy assessors copy it into the display artist field; clear
             # that unverified value so the bounded metadata finalizer can

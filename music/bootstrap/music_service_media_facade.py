@@ -23,6 +23,8 @@ class MusicServiceMediaFacade:
         cancel_event: threading.Event | None = None,
         attempt_id: int | None = None,
         on_failure: Callable[[str], None] | None = None,
+        title: str | None = None,
+        artist: str | None = None,
     ) -> str | None:
         """Compatibility facade for bounded audio downloads."""
         return download_media(
@@ -35,6 +37,8 @@ class MusicServiceMediaFacade:
             cancel_event=cancel_event,
             attempt_id=attempt_id,
             on_failure=on_failure,
+            title=title,
+            artist=artist,
         )
 
     def get_cached_telegram_file_id(

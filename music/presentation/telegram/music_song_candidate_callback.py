@@ -141,9 +141,11 @@ class MusicSongCandidateCallbackMixin:
             session.session_id,
             index + 1,
         )
+        artist = str(song.get("artist") or "").strip()
+        title = str(song.get("title") or "").strip()
         query = (
-            f"{self._clean_provider_query_part(song['artist'])} "
-            f"{self._clean_provider_query_part(song['title'])}"
+            f"{self._clean_provider_query_part(artist)} "
+            f"{self._clean_provider_query_part(title)}"
         ).strip()
 
         try:
@@ -155,8 +157,8 @@ class MusicSongCandidateCallbackMixin:
             self._ai_service.remember_song(
                 chat_id,
                 {
-                    "artist": song["artist"],
-                    "title": song["title"],
+                    "artist": artist or None,
+                    "title": title,
                     "url": song.get("url", ""),
                 },
                 actor_id=actor_id,
@@ -181,8 +183,13 @@ class MusicSongCandidateCallbackMixin:
                     and session.results_message_id == message_id
                 ):
                     try:
+                        status_text = (
+                            f"Ищу аудио: {artist} — {title}"
+                            if artist
+                            else f"Ищу аудио: {title}"
+                        )
                         edit_message_text(
-                            f"Ищу аудио: {song['artist']} — {song['title']}",
+                            status_text,
                             chat_id=chat_id,
                             message_id=message_id,
                             reply_markup=None,
@@ -208,8 +215,8 @@ class MusicSongCandidateCallbackMixin:
                 query,
                 song_candidates=[
                     {
-                        "artist": song["artist"],
-                        "title": song["title"],
+                        "artist": artist,
+                        "title": title,
                     }
                 ],
             )

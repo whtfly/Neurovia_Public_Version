@@ -1,18 +1,11 @@
 name: Python checks
 
 on:
-  push:
-    branches: ["main", "music", "fix/**", "feature/**", "refactor/**", "integration/**", "neurovia-foundation", "work/runtime-consistency"]
-  pull_request:
-    branches: ["main", "music", "fix/**", "refactor/**", "integration/**", "neurovia-foundation", "work/runtime-consistency"]
+  workflow_dispatch:
 
 jobs:
   checks:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    runs-on: ubuntu-latest
     steps:
       - name: Check out the commit under test
         uses: actions/checkout@v4

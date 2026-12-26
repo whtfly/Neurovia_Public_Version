@@ -344,35 +344,6 @@ def test_history_context_preserves_exchange_pairs_and_obeys_character_budget(
     assert previous == ["new", "answer"]
 
 
-def test_karaoke_continuation_is_sent_to_music_search_without_generation(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        "services.ai_service.chat_completion",
-        lambda *args, **kwargs: calls.append(kwargs),
-    )
-    service = AIService(
-        client=object(),
-        history_repository=type(
-            "History",
-            (),
-            {
-                "add_message": lambda self, chat_id, role, content, **kwargs: None,
-                "get": lambda self, chat_id: [
-                    {"role": "user", "content": "Продолжи эту строчку"}
-                ],
-            },
-        )(),
-    )
-
-    result = service.generate(
-        "Продолжи эту строчку",
-        chat_id=321,
-        force_role="singer",
-    )
-
-    assert result.action == "music_search"
-    assert result.query == "Продолжи эту строчку"
-    assert calls == []
 
 
 def test_last_song_context_is_isolated_between_group_members():
@@ -673,9 +644,9 @@ def test_successful_history_compaction_schedules_remaining_archive_batches():
     calls_lock = threading.Lock()
 
     class History:
-        def get_pending_compaction_messages(self, _chat_id, *, limit=12):
-            assert limit == 12
-            return [{"id": index} for index in range(12)]
+        def get_pending_compaction_messages(self, _chat_id, *, limit=30):
+            assert limit == 30
+            return [{"id": index} for index in range(30)]
 
     def compact(_chat_id, _actor_id):
         with calls_lock:
@@ -689,7 +660,7 @@ def test_successful_history_compaction_schedules_remaining_archive_batches():
     service.history = History()
     service.history_compactor = SimpleNamespace(
         _scope_for_compaction=lambda _chat_id, _actor_id: ("user", 123),
-        MIN_ARCHIVE_MESSAGES=12,
+        MIN_ARCHIVE_MESSAGES=30,
         compact_if_needed=compact,
     )
 
@@ -721,19 +692,10 @@ def test_postprocess_preserves_horizontal_rules_inside_code_fences():
     assert result == source
 
 
-def test_postprocess_normalizes_before_math_formatting(monkeypatch):
-    from services import ai_service
-
-    captured = []
-    monkeypatch.setattr(
-        ai_service,
-        "format_math_response",
-        lambda text: captured.append(text) or text,
-    )
-    result = AIService._postprocess_response("Шаг 1\n---\nШаг 2", "math_tutor")
+def test_postprocess_normalizes_horizontal_rules_without_role_specific_formatter():
+    result = AIService._postprocess_response("Шаг 1\n---\nШаг 2", "friend")
 
     assert result == "Шаг 1\n\nШаг 2"
-    assert captured == [result]
 
 
 def test_postprocess_converts_markdown_tables_without_losing_values():

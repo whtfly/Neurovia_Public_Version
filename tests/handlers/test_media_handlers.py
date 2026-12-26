@@ -320,6 +320,34 @@ def test_shutdown_does_not_wait_for_a_stuck_media_download(tmp_path, monkeypatch
     assert shutdown(wait_timeout=1.0) is True
     assert list(tmp_path.iterdir()) == []
 
+def test_voice_whisper_hallucination_returns_unrecognized_speech_hint(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(config, "TEMP_DIR", tmp_path)
+    bot = FakeBot()
+    process_ai = MagicMock()
+    monkeypatch.setattr(
+        media_handlers,
+        "audio_transcription",
+        lambda *_args, **_kwargs: "Thanks for watching!",
+    )
+    monkeypatch.setattr(media_handlers, "process_ai_message", process_ai)
+
+    register(bot, ai_service=MagicMock())
+    bot.handlers["voice"](make_voice_message())
+
+    process_ai.assert_not_called()
+    assert bot.replies == [
+        (
+            100,
+            "Не удалось разобрать слова в голосовом "
+            "(возможно, слишком громкая музыка или шум). "
+            "Напиши строчку текстом или название трека",
+        )
+    ]
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_voice_uses_whisper_without_shazam_dependency(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "TEMP_DIR", tmp_path)
     bot = FakeBot()

@@ -31,6 +31,29 @@ class MusicSessionPhase(StrEnum):
     EXPIRED = "expired"
 
 
+class ActiveInputState(StrEnum):
+    """Explicit text-routing state, independent from background session lifecycle."""
+
+    IDLE = "idle"
+    AWAITING_MUSIC_SEARCH = "search"
+    AWAITING_MUSIC_CLUE = "clue"
+    AWAITING_LYRICS_INPUT = "lyrics"
+    AWAITING_POPULAR_ARTIST = "popular"
+
+
+class PassiveSessionState(StrEnum):
+    """Background session state that never claims arbitrary incoming text."""
+
+    PASSIVE_RESULTS = "passive_results"
+
+
+class PassiveResultsPhase(StrEnum):
+    """Read-only lifecycle labels exposed by passive result sessions."""
+
+    AUDIO_CANDIDATES = "audio_candidates"
+    COMPLETED = "completed"
+
+
 class InvalidTransitionError(ValueError):
     """Raised when a session phase transition violates the domain FSM."""
 

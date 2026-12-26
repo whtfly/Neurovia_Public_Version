@@ -28,7 +28,6 @@ class LyricsUIState:
         self.pages: OrderedDict[tuple[tuple[int, int], str], list[str]] = OrderedDict()
         self.access: dict[tuple[tuple[int, int], str], float] = {}
         self.titles: dict[tuple[tuple[int, int], str], str] = {}
-        self.modes: dict[tuple[tuple[int, int], str], str] = {}
         self.active_tracks: dict[tuple[int, int], str] = {}
         self.last_pages: dict[tuple[tuple[int, int], str], int] = {}
 
@@ -41,7 +40,6 @@ class LyricsUIState:
         self.pages.pop(cache_key, None)
         self.access.pop(cache_key, None)
         self.titles.pop(cache_key, None)
-        self.modes.pop(cache_key, None)
         self.last_pages.pop(cache_key, None)
         scope_key, track_id = cache_key
         if self.active_tracks.get(scope_key) == track_id:
@@ -98,14 +96,6 @@ class LyricsUIState:
                 self._touch(cache_key)
             return self.titles.get(cache_key)
 
-    def get_mode(self, cache_key) -> str | None:
-        """Return the cached lyrics interaction mode."""
-        with self._lock:
-            self.prune()
-            if cache_key in self.pages:
-                self._touch(cache_key)
-            return self.modes.get(cache_key)
-
     def get_last_page(self, cache_key) -> int:
         """Return the last displayed page index, defaulting to the first page."""
         with self._lock:
@@ -126,7 +116,6 @@ class LyricsUIState:
         track_id: str,
         pages: list[str],
         title: str,
-        mode: str,
         *,
         last_page: int = 0,
         make_active: bool = True,
@@ -138,7 +127,6 @@ class LyricsUIState:
             self.pages[cache_key] = pages
             self._touch(cache_key)
             self.titles[cache_key] = title
-            self.modes[cache_key] = mode
             self.last_pages[cache_key] = last_page
             if make_active:
                 self.active_tracks[scope_key] = str(track_id)

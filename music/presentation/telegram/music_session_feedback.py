@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Callable
 
@@ -51,11 +52,40 @@ class MusicSessionFeedback:
                 time.monotonic() + self._awaiting_clue_ttl_seconds
             )
             if send_prompt:
-                message = self._bot.send_message(
-                    chat_id,
-                    "Понял, это не та песня. Пришли ещё одну строчку или имя исполнителя — "
-                    "добавлю к предыдущей подсказке. Окно уточнения действует 3 минуты.",
+                from telebot import types
+
+                keyboard = types.InlineKeyboardMarkup()
+                keyboard.add(
+                    types.InlineKeyboardButton(
+                        "Отменить уточнение",
+                        callback_data=(
+                            f"music:cancel_clue:{session.session_id}:{session.owner_id}"
+                        ),
+                    )
                 )
+                prompt = (
+                    "Понял, это не та песня. Пришли ещё одну строчку или имя исполнителя — "
+                    "добавлю к предыдущей подсказке. Окно уточнения действует 3 минуты."
+                )
+                send_message = self._bot.send_message
+                try:
+                    parameters = inspect.signature(send_message).parameters
+                except (TypeError, ValueError):
+                    parameters = {}
+                accepts_keywords = any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                )
+                if "reply_markup" in parameters or accepts_keywords:
+                    message = send_message(
+                        chat_id,
+                        prompt,
+                        reply_markup=keyboard,
+                    )
+                else:
+                    # Minimal bot adapters may implement only send_message(chat, text).
+                    message = send_message(chat_id, prompt)
                 message_id = getattr(message, "message_id", None)
                 if message_id is not None:
                     session.ui_message_ids.add(message_id)
+                    session.status_message_id = message_id

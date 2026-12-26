@@ -55,6 +55,16 @@ class MusicDownloadProviderMixin:
                 download_kwargs["attempt_id"] = attempt_id
             if "on_failure" in download_parameters:
                 download_kwargs["on_failure"] = download_failure_reasons.append
+            if "title" in download_parameters:
+                download_kwargs["title"] = (
+                    candidate_track.get("display_title")
+                    or candidate_track.get("title")
+                )
+            if "artist" in download_parameters:
+                download_kwargs["artist"] = (
+                    candidate_track.get("display_artist")
+                    or candidate_track.get("artist")
+                )
             downloaded = download_method(
                 candidate_track["url"],
                 str(attempt_base),

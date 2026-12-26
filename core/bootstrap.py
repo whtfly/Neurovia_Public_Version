@@ -12,7 +12,6 @@ from groq import Groq
 
 import config
 from core.application import Application
-from core.bot_status import BotStatusSync
 from core.bot import create_bot
 from core.lifecycle_client import extract_lifecycle_credentials
 from core.maintenance import PeriodicMaintenanceWorker
@@ -344,10 +343,6 @@ def create_application() -> Application:
             on_quota_alert_shutdown=lambda: (
                 set_quota_alert_callback(None),
                 set_quota_alert_dispatcher(None),
-            ),
-            bot_status_sync=BotStatusSync(
-                config.TELEGRAM_TOKEN,
-                config.BOT_STATUS_SETTINGS,
             ),
         )
 

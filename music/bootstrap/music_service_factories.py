@@ -14,10 +14,14 @@ from music.application.candidate_search_dependencies import (
     CandidateSearchDependencies,
 )
 from music.application.music_search import MusicSearch, MusicSearchDependencies
+from music.application.metadata_enrichment import TrackArtistEnricher
 from music.application.track_identity_resolver import TrackIdentityResolver
 from music.domain.identity_matching import evaluate_candidate_identity
 from music.infrastructure.providers.itunes_catalog import ITunesCatalog
-from music.infrastructure.provider_runtime import provider_is_available
+from music.infrastructure.provider_runtime import (
+    provider_is_available,
+    record_provider_failure,
+)
 from music.infrastructure.providers.yt_dlp_audio import (
     YtDlpAudioDependencies,
     YtDlpAudioProvider,
@@ -36,6 +40,59 @@ from music.bootstrap.music_service_helpers import (
 )
 
 
+
+
+class _LyricsCatalogArtistLookup:
+    """Adapt the existing LRCLIB/Genius candidate lookup to the narrow artist port."""
+
+    def __init__(self, lyrics_service) -> None:
+        self._lyrics_service = lyrics_service
+
+    def lookup_artist_candidates(
+        self,
+        canonical_title: str,
+        *,
+        query_hint: str = "",
+        limit: int = 5,
+        cancel_event=None,
+    ) -> list[dict]:
+        if cancel_event is not None and cancel_event.is_set():
+            return []
+        lookup_query = (
+            query_hint
+            if " - " in query_hint
+            else canonical_title
+        )
+        records = self._lyrics_service.find_lyrics_candidates(
+            lookup_query,
+            limit=min(5, max(1, int(limit))),
+            cancel_event=cancel_event,
+        )
+        normalized = []
+        for entry in records or ():
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if not isinstance(entry, (tuple, list)) or len(entry) != 4:
+                continue
+            artist, title, source, payload = entry
+            if not isinstance(payload, dict):
+                payload = {}
+            lyrics = (
+                payload.get("plainLyrics")
+                or payload.get("syncedLyrics")
+                or payload.get("lyrics")
+                or ""
+            )
+            normalized.append(
+                {
+                    "artist": artist,
+                    "title": title,
+                    "source": source,
+                    "duration": payload.get("duration"),
+                    "lyrics": lyrics,
+                }
+            )
+        return normalized
 
 
 def _service_method(service, name):
@@ -150,6 +207,22 @@ def build_music_search(service):
             provider_status=ProviderStatus,
             wait=service._provider_wait,
             provider_is_available=provider_is_available,
+            record_provider_failure=record_provider_failure,
+            evaluate_candidate_identity=evaluate_candidate_identity,
+            filter_unwanted_variants=filter_unwanted_variants,
+            artist_enricher=TrackArtistEnricher(
+                _LyricsCatalogArtistLookup(service._lyrics_lookup_service)
+                if getattr(service, "_lyrics_lookup_service", None) is not None
+                else None,
+                executor=_service_executor(service, "_metadata_executor"),
+            ),
+            extract_candidate_metadata=_service_method(
+                service, "_extract_candidate_metadata"
+            ),
+            track_identity_resolver=TrackIdentityResolver(
+                (ITunesCatalog(),),
+                normalize=normalize_match_text,
+            ),
         )
     )
 
@@ -188,6 +261,7 @@ def build_candidate_search(service):
             service, "_assess_music_candidate"
         ),
         wait=service._provider_wait,
+        record_provider_failure=record_provider_failure,
     )
     return CandidateSearch(
         CandidateSearchDependencies(
@@ -203,6 +277,9 @@ def build_candidate_search(service):
                 service, "_orchestration_executor", "_search_executor"
             ),
             search_with_discovery=_service_method(service, "search_with_discovery"),
+            search_with_discovery_result=_service_method(
+                service, "search_with_discovery_result"
+            ),
             submit_with_context=_service_method(service, "_submit_with_context"),
             typed_provider_outcome=service.TypedProviderOutcome,
             provider_search=provider_dependencies,

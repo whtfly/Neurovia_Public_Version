@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from music.domain.identity import parse_explicit_artist_title
+from music.domain.metadata_sanitizer import apply_sanitized_metadata, is_garbage_or_aggregator_artist
 
 from music.application.candidate_identity import (
     CandidateIdentityDependencies,
@@ -44,6 +45,57 @@ class CandidateRanking:
             )
         )
 
+    def _infer_artist_title_matches(
+        self,
+        candidates: list[dict],
+        query: str,
+    ) -> list[dict]:
+        """Recover undelimited artist/title intent using strict identity checks."""
+        query_parts = str(query or "").split()
+        if len(query_parts) < 2 or len(query_parts) > 8:
+            return []
+
+        evaluate = self._dependencies.evaluate_candidate_identity
+        if not callable(evaluate):
+            return []
+
+        confirmed: list[dict] = []
+        seen: set[str] = set()
+        for split_at in range(1, len(query_parts)):
+            expected = {
+                "artist": " ".join(query_parts[:split_at]),
+                "title": " ".join(query_parts[split_at:]),
+            }
+            for candidate in candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                url = str(candidate.get("url") or "")
+                identity = url or (
+                    f"{candidate.get('artist')}|{candidate.get('title')}"
+                )
+                if identity in seen:
+                    continue
+                try:
+                    verdict = evaluate(
+                        candidate,
+                        expected,
+                        query=expected["title"],
+                    )
+                except Exception:
+                    continue
+                if verdict.get("status") != "confirmed":
+                    continue
+                item = dict(candidate)
+                item["identity_status"] = "confirmed"
+                item["identity_reason"] = (
+                    "inferred_artist_title:"
+                    + str(verdict.get("reason") or "confirmed")
+                )
+                seen.add(identity)
+                confirmed.append(item)
+
+        return confirmed
+
     def rank_raw_candidates(
         self,
         raw_candidates: list[dict],
@@ -52,10 +104,13 @@ class CandidateRanking:
         expected: dict | None,
         max_results: int,
         cancel_event: threading.Event | None = None,
+        variant_query: str | None = None,
     ) -> list[dict]:
         """Enrich a bounded top-three sample, then rank the complete raw pool."""
         raw_candidates = [
-            self._dependencies.normalise_provider_track_identity(item)
+            apply_sanitized_metadata(
+                self._dependencies.normalise_provider_track_identity(item)
+            )
             for item in raw_candidates
         ]
         ranked = self._dependencies.rank_music_results(
@@ -92,6 +147,13 @@ class CandidateRanking:
         }
         merge_fields = (
             "artist",
+            "raw_artist",
+            "canonical_title",
+            "canonical_artist",
+            "display_title",
+            "display_artist",
+            "version_type",
+            "version_label",
             "artist_verified",
             "uploader",
             "channel",
@@ -113,11 +175,20 @@ class CandidateRanking:
                 for field in merge_fields:
                     if extra.get(field) is not None:
                         item[field] = extra[field]
+                if extra.get("artist") and not is_garbage_or_aggregator_artist(
+                    extra.get("artist")
+                ):
+                    item["raw_artist"] = extra["artist"]
             if parsed_identity:
-                item["artist"] = parsed_artist
+                if parsed_artist and not is_garbage_or_aggregator_artist(parsed_artist):
+                    item["artist"] = parsed_artist
+                    item["raw_artist"] = parsed_artist
+                    if item.get("artist_verified") is None:
+                        item["artist_verified"] = False
+                elif not item.get("artist"):
+                    item["artist_verified"] = False
                 item["title"] = parsed_title
-                item["artist_verified"] = False
-            complete_pool.append(item)
+            complete_pool.append(apply_sanitized_metadata(item))
 
         ranked = self._dependencies.rank_music_results(
             complete_pool,
@@ -161,8 +232,24 @@ class CandidateRanking:
         elif expected:
             ranked = self.filter_relevant_candidates(ranked, expected)
         else:
-            ranked = [item for item in ranked if item.get("title_match")]
-        ranked = self._dependencies.filter_unwanted_variants(ranked, query)
+            title_matches = [
+                item for item in ranked if item.get("title_match")
+            ]
+            if title_matches:
+                ranked = title_matches
+            else:
+                # A plain "artist title" query has no explicit delimiter, so
+                # split_artist_title() intentionally returns None. Comparing
+                # every provider title with the entire query rejects valid
+                # one- or two-word titles. Recover only identities that the
+                # strict artist/title evaluator independently confirms.
+                ranked = self._infer_artist_title_matches(
+                    complete_pool,
+                    query,
+                )
+        ranked = self._dependencies.filter_unwanted_variants(
+            ranked, variant_query if variant_query is not None else query
+        )
         return ranked[:max_results]
 
     def split_artist_title(self, query: str) -> dict[str, str] | None:

@@ -113,7 +113,7 @@ class SQLiteDailyReportStore:
         )
 
     def ensure_backlog(self, today: date) -> None:
-        """Create missing report rows from the oldest retained metric day."""
+        """Keep only yesterday as the pending report target; discard older backlog."""
         yesterday = today - timedelta(days=1)
         cutoff = today - timedelta(days=DAILY_RETENTION_DAYS - 1)
         with self._connection(write=True) as connection:
@@ -124,37 +124,20 @@ class SQLiteDailyReportStore:
                 """,
                 (cutoff.isoformat(),),
             )
-            existing = connection.execute(
-                "SELECT MIN(report_day) FROM runtime_daily_reports"
-            ).fetchone()[0]
-            metric_day = connection.execute(
-                "SELECT MIN(day) FROM runtime_daily_stats"
-            ).fetchone()[0]
-            moderation_day = None
-            if self._table_exists(connection, "moderation_daily_stats"):
-                moderation_day = connection.execute(
-                    "SELECT MIN(day) FROM moderation_daily_stats"
-                ).fetchone()[0]
-            candidates = [
-                value
-                for value in (existing, metric_day, moderation_day)
-                if isinstance(value, str) and value
-            ]
-            first_day = (
-                max(cutoff, min(date.fromisoformat(value) for value in candidates))
-                if candidates
-                else yesterday
+            connection.execute(
+                """
+                DELETE FROM runtime_daily_reports
+                WHERE report_day < ? AND status != 'sent'
+                """,
+                (yesterday.isoformat(),),
             )
-            current = first_day
-            while current <= yesterday:
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO runtime_daily_reports (report_day)
-                    VALUES (?)
-                    """,
-                    (current.isoformat(),),
-                )
-                current += timedelta(days=1)
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO runtime_daily_reports (report_day)
+                VALUES (?)
+                """,
+                (yesterday.isoformat(),),
+            )
 
     def build_report(self, report_day: str) -> dict:
         """Read a consistent daily aggregate snapshot without personal content."""
@@ -473,7 +456,7 @@ class SQLiteDailyReportStore:
         return bool(row and row["summary_sent"])
 
     def mark_summary_sent(self, report_day: str) -> None:
-        """Persist summary delivery before attempting the JSON document."""
+        """Persist confirmation that Telegram accepted the daily summary."""
         with self._connection(write=True) as connection:
             cursor = connection.execute(
                 """

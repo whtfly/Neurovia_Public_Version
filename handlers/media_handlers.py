@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import math
+import re
 import subprocess
 import tempfile
 import threading
@@ -38,6 +39,23 @@ from services.runtime_metrics import (
 
 logger = logging.getLogger(__name__)
 user_logger = logging.getLogger("neurovia.user")
+
+_WHISPER_HALLUCINATION_PHRASES = frozenset(
+    {
+        "thanks for watching",
+        "thank you for watching",
+        "продолжение следует",
+        "субтитры сделал",
+        "редактор субтитров",
+    }
+)
+
+
+def _is_whisper_hallucination(text: str) -> bool:
+    """Return whether Whisper produced a known non-speech outro/subtitle phrase."""
+    normalized = re.sub(r"[^\w\s]", " ", text.casefold())
+    normalized = " ".join(normalized.split())
+    return normalized in _WHISPER_HALLUCINATION_PHRASES
 
 # Telegram's Bot API currently limits downloadable files to 20 MB.
 MAX_MEDIA_DOWNLOAD_BYTES = 20 * 1024 * 1024
@@ -334,21 +352,6 @@ def _describe_image(
         reset_current_user(context_token)
 
 
-def _cancel_media_music_searches(
-    cancel_music_search,
-    cancel_popular_search,
-    message,
-) -> None:
-    """Cancel music modes only for the media sender with a known Telegram ID."""
-    actor_id = get_message_actor_id(message)
-    if not isinstance(actor_id, int) or isinstance(actor_id, bool) or actor_id <= 0:
-        return
-    if cancel_music_search is not None:
-        cancel_music_search(message.chat.id, actor_id=actor_id)
-    if cancel_popular_search is not None:
-        cancel_popular_search(chat_id=message.chat.id, actor_id=actor_id)
-
-
 def register_media_handlers(
     bot,
     ai_service,
@@ -357,6 +360,8 @@ def register_media_handlers(
     cancel_music_search=None,
     request_guard=None,
     cancel_popular_search=None,
+    music_pending=None,
+    route_music_input=None,
 ) -> Callable[..., bool]:
     """Register Telegram handlers for incoming media messages."""
     media_shutdown_event = threading.Event()
@@ -378,12 +383,78 @@ def register_media_handlers(
             active_media_downloads = max(0, active_media_downloads + delta)
 
 
+    def _snapshot_active_music_mode(message):
+        actor_id = get_message_actor_id(message)
+        if (
+            not isinstance(actor_id, int)
+            or isinstance(actor_id, bool)
+            or actor_id <= 0
+        ):
+            return None
+        # Media input supersedes the lightweight popular-artist prompt even
+        # when the pending-mode adapter is not wired into this handler.
+        # Cancellation is scoped to this chat and sender by the callback.
+        if callable(cancel_popular_search):
+            cancel_popular_search(chat_id=message.chat.id, actor_id=actor_id)
+        if music_pending is None:
+            return None
+        mode_state = music_pending.peek_state((message.chat.id, actor_id))
+        if mode_state is None:
+            return None
+        if mode_state.mode == "popular":
+            return None
+        if mode_state.mode not in {"search", "clue", "lyrics"}:
+            return None
+        return mode_state
+
+    def _route_recognized_music_input(
+        message,
+        recognized_text: str,
+        mode_state,
+        admission_context,
+        *,
+        on_admitted=None,
+    ) -> tuple[bool, bool]:
+        if mode_state is None:
+            return False, False
+        if not recognized_text.strip():
+            # OCR/transcription produced no usable text. Keep the explicit
+            # music prompt active and never reinterpret the media placeholder
+            # as an unrelated AI request.
+            return True, False
+        if route_music_input is None:
+            # A media update that arrived during an explicit music mode must
+            # not silently become an unrelated general-AI request.
+            return True, False
+        try:
+            result = route_music_input(
+                message,
+                recognized_text.strip(),
+                mode_state,
+                admission_context=admission_context,
+                on_admitted=on_admitted,
+            )
+            if isinstance(result, tuple) and len(result) == 2:
+                # A stale captured generation is intentionally dropped rather
+                # than falling through to the general AI path.
+                return True, bool(result[0]) and bool(result[1])
+            return True, False
+        except Exception:
+            logger.exception(
+                "media.active_music_input_route_failed | chat=%s mode=%s",
+                message.chat.id,
+                getattr(mode_state, "mode", None),
+            )
+            # Do not leak a captured music input into the general AI route.
+            return True, False
+
     def _handle_voice(
         message,
         music_search_handler=None,
         typing_status=None,
         guard_decision=None,
         admission_context=None,
+        mode_state=None,
     ):
         chat_id = message.chat.id
         voice_path: Path | None = None
@@ -404,10 +475,6 @@ def register_media_handlers(
             incoming_logged = True
 
         try:
-            _cancel_media_music_searches(
-                cancel_music_search, cancel_popular_search, message
-            )
-
             if message.voice.duration > config.MAX_VOICE_DURATION:
                 bot.reply_to(
                     message,
@@ -464,6 +531,20 @@ def register_media_handlers(
                 user_text = str(transcription).strip()
             _log_voice_incoming()
 
+            caption = getattr(message, "caption", None)
+            if (
+                user_text
+                and not (isinstance(caption, str) and caption.strip())
+                and _is_whisper_hallucination(user_text)
+            ):
+                bot.reply_to(
+                    message,
+                    "Не удалось разобрать слова в голосовом "
+                    "(возможно, слишком громкая музыка или шум). "
+                    "Напиши строчку текстом или название трека",
+                )
+                return
+
             max_text_length = getattr(request_guard, "max_text_length", None)
             if (
                 user_text
@@ -477,6 +558,20 @@ def register_media_handlers(
                 return
 
             if user_text and not media_shutdown_event.is_set():
+                route_handled, route_transferred = _route_recognized_music_input(
+                    message,
+                    user_text,
+                    mode_state,
+                    admission_context,
+                    on_admitted=_log_voice_incoming,
+                )
+                if route_handled:
+                    if (
+                        route_transferred
+                        and isinstance(music_search_handler, _AdmissionMusicSearchAdapter)
+                    ):
+                        music_search_handler.transferred = True
+                    return
                 process_ai_message(
                     bot,
                     ai_service,
@@ -592,13 +687,21 @@ def register_media_handlers(
         music_search_handler=None,
         guard_decision=None,
         admission_context=None,
+        mode_state=None,
     ):
         chat_id = message.chat.id
-        _cancel_media_music_searches(
-            cancel_music_search, cancel_popular_search, message
-        )
-
         user_logger.info(log_incoming(message, "стикер"))
+        if mode_state is not None and mode_state.mode in {
+            "search",
+            "clue",
+            "lyrics",
+            "popular",
+        }:
+            bot.reply_to(
+                message,
+                "Сейчас активен музыкальный ввод. Отправь название или фрагмент песни текстом, голосовым сообщением или фото с текстом.",
+            )
+            return
         try:
             sticker = message.sticker
             file_id = (
@@ -669,11 +772,9 @@ def register_media_handlers(
         typing_status=None,
         guard_decision=None,
         admission_context=None,
+        mode_state=None,
     ):
         chat_id = message.chat.id
-        _cancel_media_music_searches(
-            cancel_music_search, cancel_popular_search, message
-        )
 
         try:
             image_bytes = _download_file_bytes(
@@ -682,10 +783,16 @@ def register_media_handlers(
                 cancel_event=media_shutdown_event,
                 download_tracker=track_media_download,
             )
+            vision_instruction = (
+                "Извлеки только видимый на изображении текст, сохраняя имена, названия и порядок строк. "
+                "Не описывай само изображение. Если читаемого текста нет, верни пустую строку."
+                if mode_state is not None
+                else "Перепиши текст или условие задачи с картинки. Если текста нет, кратко опиши изображение."
+            )
             description = _describe_image(
                 groq_client,
                 image_bytes,
-                "Перепиши текст или условие задачи с картинки. Если текста нет, кратко опиши изображение.",
+                vision_instruction,
                 get_message_actor_id(message),
                 "photo",
             )
@@ -695,6 +802,11 @@ def register_media_handlers(
                 else ""
             )
             prompt = f"[Фото: {description}].{caption}"
+            music_input_text = " ".join(
+                part.strip()
+                for part in (description, getattr(message, "caption", None) or "")
+                if isinstance(part, str) and part.strip()
+            )
         except GroqQuotaExceeded as exc:
             logger.warning(
                 "[GROQ][QUOTA][VISION_REJECTED] chat=%s model=%s reason=%s retry_after=%.1f",
@@ -714,8 +826,23 @@ def register_media_handlers(
         except Exception:
             logger.exception("Не удалось распознать фото в чате %s", chat_id)
             prompt = "Пользователь прислал фото, но я не смог его распознать."
+            # Failed OCR is not a valid music query; preserve the pending mode.
+            music_input_text = ""
 
         if media_shutdown_event.is_set():
+            return
+        route_handled, route_transferred = _route_recognized_music_input(
+            message,
+            music_input_text,
+            mode_state,
+            admission_context,
+        )
+        if route_handled:
+            if (
+                route_transferred
+                and isinstance(music_search_handler, _AdmissionMusicSearchAdapter)
+            ):
+                music_search_handler.transferred = True
             return
         process_ai_message(
             bot,
@@ -741,12 +868,20 @@ def register_media_handlers(
 
     @bot.message_handler(content_types=["video"])
     def handle_video(message):
-        """Handle an incoming video by extracting and processing its audio."""
-        _cancel_media_music_searches(
-            cancel_music_search, cancel_popular_search, message
-        )
-
+        """Handle video without consuming an active music input mode."""
         user_logger.info(log_incoming(message, "видео"))
+        mode_state = _snapshot_active_music_mode(message)
+        if mode_state is not None and mode_state.mode in {
+            "search",
+            "clue",
+            "lyrics",
+            "popular",
+        }:
+            bot.reply_to(
+                message,
+                "Сейчас активен музыкальный ввод. Отправь название или фрагмент песни текстом, голосовым сообщением или фото с текстом.",
+            )
+            return
         bot.reply_to(
             message,
             "Ого, видео!  Я пока не умею смотреть видео напрямую, "
@@ -754,6 +889,13 @@ def register_media_handlers(
         )
 
     def _run_guarded_media(message, handler, media_type: str) -> None:
+        # Capture the input generation synchronously at Telegram dispatch time,
+        # before admission, queueing, download, Whisper, or Vision can yield.
+        mode_state = (
+            _snapshot_active_music_mode(message)
+            if media_type in {"voice", "photo", "sticker"}
+            else None
+        )
         # Voice logging is deferred until Whisper completes so the recognized
         # text can be included. Other media is logged only after admission.
         admission_context = get_current_admission_context()
@@ -851,6 +993,7 @@ def register_media_handlers(
                             typing_status=typing_status,
                             guard_decision=decision,
                             admission_context=admission_context,
+                            mode_state=mode_state,
                         )
                 else:
                     handler(
@@ -858,6 +1001,7 @@ def register_media_handlers(
                         music_search_handler,
                         guard_decision=decision,
                         admission_context=admission_context,
+                        mode_state=mode_state,
                     )
             except Exception:
                 logger.exception(

@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 import config
 import yt_dlp
 from music.infrastructure.providers.yt_dlp_search import _soundcloud_ytdlp_cache_dir
+from music.domain.metadata_sanitizer import clean_artist_name, sanitize_track_metadata
+from music.infrastructure.id3_tagger import write_mp3_id3_tags
 from music.infrastructure.provider_runtime import (
     DOWNLOAD_SLOT_WAIT_TIMEOUT,
     DOWNLOAD_TIMEOUT_SECONDS,
@@ -17,7 +19,6 @@ from music.infrastructure.provider_runtime import (
     FFmpegWatchdogTimeout,
     run_ffmpeg_convert_with_cancel,
     _YtDlpLogger,
-    YOUTUBE_PLAYER_CLIENT_PROFILES,
     abandon_provider_probe,
     provider_is_available,
     record_provider_failure,
@@ -88,6 +89,8 @@ class AudioDownloader:
         cancel_event: threading.Event | None = None,
         attempt_id: int | None = None,
         on_failure: Callable[[str], None] | None = None,
+        title: str | None = None,
+        artist: str | None = None,
     ) -> str | None:
         """Скачивает аудио в MP3 и поддерживает отмену текущей операции.
 
@@ -228,100 +231,8 @@ class AudioDownloader:
 
             try:
                 run_download()
-            except yt_dlp.utils.DownloadError as exc:
-                message = str(exc)
-                normalized_message = message.casefold()
-                youtube_clients = tuple(
-                    options.get("extractor_args", {})
-                    .get("youtube", {})
-                    .get("player_client", [])
-                )
-                age_restricted = _YtDlpLogger._is_age_restriction(message)
-                retryable_client_error = (
-                    provider_name == "YouTube"
-                    and not age_restricted
-                    and any(
-                        marker in normalized_message
-                        for marker in (
-                            "not a bot",
-                            "bot check",
-                            "bot-check",
-                            "verify you're human",
-                            "confirm you're human",
-                            "confirm you are human",
-                            "sign in to confirm",
-                            "sign in to view",
-                            "http error 403",
-                            "403 forbidden",
-                            "extractor error",
-                            "extractor_error",
-                            "extractorerror",
-                            "unable to extract",
-                        )
-                    )
-                )
-                if retryable_client_error:
-                    last_error = exc
-                    retry_count = 0
-                    for profile in YOUTUBE_PLAYER_CLIENT_PROFILES:
-                        if tuple(profile) == youtube_clients:
-                            continue
-                        if retry_count >= 2:
-                            break
-                        remaining = self.download_timeout_seconds - (
-                            time.monotonic() - download_started_at
-                        )
-                        if remaining <= 5.0 or (
-                            cancel_event is not None and cancel_event.is_set()
-                        ):
-                            break
-                        retry_count += 1
-                        options["_neurovia_player_client_profile"] = list(profile)
-                        self._build_ydl_options(options)
-                        logger.warning(
-                            "[MUSIC][DOWNLOAD][YOUTUBE_CLIENT_RETRY] attempt=%s "
-                            "profile=%s retry=%s",
-                            attempt_label,
-                            ",".join(profile),
-                            retry_count,
-                        )
-                        check_cancellation({})
-                        try:
-                            run_download()
-                        except yt_dlp.utils.DownloadError as retry_error:
-                            last_error = retry_error
-                            if _YtDlpLogger._is_age_restriction(str(retry_error)):
-                                break
-                        else:
-                            last_error = None
-                            break
-                    if last_error is not None:
-                        raise last_error
-                else:
-                    can_retry_android = (
-                        provider_name == "YouTube"
-                        and "android" not in youtube_clients
-                        and (
-                            "requested format is not available" in normalized_message
-                            or "only images are available for download"
-                            in normalized_message
-                        )
-                        and time.monotonic() - download_started_at
-                        < self.download_timeout_seconds
-                        and not (cancel_event is not None and cancel_event.is_set())
-                    )
-                    if not can_retry_android:
-                        raise
-
-                    logger.warning(
-                        "[MUSIC][DOWNLOAD][YOUTUBE_CLIENT_RETRY] attempt=%s "
-                        "previous_clients=%s fallback=android reason=no_downloadable_format",
-                        attempt_label,
-                        ",".join(youtube_clients) or "default",
-                    )
-                    options["extractor_args"]["youtube"]["player_client"] = ["android"]
-                    check_cancellation({})
-                    run_download()
+            except yt_dlp.utils.DownloadError:
+                raise
 
             if cancel_event is not None and cancel_event.is_set():
                 logger.info(
@@ -343,6 +254,36 @@ class AudioDownloader:
                 except OSError:
                     logger.warning("Не удалось удалить слишком большой MP3.")
                 return None
+
+            metadata = sanitize_track_metadata(title, artist)
+            tag_title = metadata.display_title
+            tag_artist = clean_artist_name(metadata.display_artist)
+            if tag_title or tag_artist:
+                try:
+                    write_mp3_id3_tags(
+                        mp3_path,
+                        title=tag_title,
+                        artist=tag_artist,
+                        cancel_event=cancel_event,
+                    )
+                except InterruptedError:
+                    logger.info(
+                        "[MUSIC][DOWNLOAD][CANCELLED] attempt=%s stage=id3_tagging",
+                        attempt_label,
+                    )
+                    return None
+                except Exception:
+                    logger.warning(
+                        "[MUSIC][DOWNLOAD][ID3_TAGGING_FAILED] attempt=%s",
+                        attempt_label,
+                        exc_info=True,
+                    )
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                if mp3_path.stat().st_size > config.MAX_AUDIO_UPLOAD_BYTES:
+                    log_download_failure("tagged_file_too_large")
+                    mp3_path.unlink(missing_ok=True)
+                    return None
 
             logger.info(
                 "[MUSIC][DOWNLOAD][PROVIDER_SUCCESS] attempt=%s source=%s size_bytes=%s",

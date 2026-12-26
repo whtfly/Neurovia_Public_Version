@@ -1,10 +1,15 @@
-# Deprecation register
+# Реестр удалений и упрощения архитектуры
 
-All previously documented music compatibility aliases and forwarding modules
-have been removed from `services/`, `handlers/`, and `storage/`. Production
-code and tests now import their canonical implementations under `music/`
-directly.
+## Удалённые подходы
 
-Do not add a new compatibility shim without a confirmed existing consumer or
-an explicitly approved migration contract. Any necessary transition must name
-the canonical replacement, consumer, removal gate, and review date.
+- Старый многоступенчатый конвейер угадывания композиции с независимыми retry/recovery-волнами, повторным обогащением и последовательными gates для каждой гипотезы не является целевой архитектурой. Его заменяет единый трёхшаговый контракт из MUSIC_ARCHITECTURE.md: санитарная маршрутизация; параллельная AI-нормализация вместе с LRCLIB/Genius; audio discovery, canonical validation, ranking и delivery.
+- Устаревший набор хрупких unit-тестов внутренних деталей выведен из актуального музыкального test tree и не является контрактом production-кода. Вместо примерно 2400 legacy-тестов внутренних деталей используется компактный tests/music/test_music_behavior.py с поведенческими проверками публичных контрактов, а также import smoke test и архитектурная проверка границ.
+- Compatibility wrappers, forwarding modules, дублирующие resolver services и state stores не добавляются ради старых тестов или исторических импортов. Используется канонический пакет music/ и его слои.
+
+## Правила
+
+- Не добавляй compatibility shim без доказанного внешнего потребителя и отдельного согласования Team Lead.
+- Не сохраняй внутреннюю совместимость ценой усложнения production-кода.
+- При удалении внутреннего API обновляй реальные потребители и поведенческие тесты в одном изменении.
+- Не удаляй внешние контракты Telegram callback_data, persisted data или публичные интеграции без отдельного плана миграции.
+- Если решение заменено новым ADR, старое решение сохраняется только как исторический контекст и не используется как действующая инструкция.

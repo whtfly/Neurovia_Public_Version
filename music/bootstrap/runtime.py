@@ -127,6 +127,12 @@ class MusicService(
                 logger.exception(
                     "Music SQLite cache is unavailable; continuing without disk cache."
                 )
+        # Lyrics catalog lookup is shared with artist enrichment; it owns no
+        # persistent provider session and reuses the music cache/rate gates.
+        from music.bootstrap.lyrics_service import LyricsService
+
+        self._lyrics_lookup_service = LyricsService(cache=self._music_cache)
+
         # Compose stateless search components once. Their dependencies are bound
         # to this service instance and reused by every request; per-request state
         # remains in the call arguments and provider execution context.

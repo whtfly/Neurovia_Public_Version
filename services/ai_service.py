@@ -17,7 +17,6 @@ from prompts.base import BASE_PERSONALITY, RUNTIME_CAPABILITIES
 from prompts.examples import STYLE_EXAMPLES, EXAMPLES_INSTRUCTION
 from prompts.roles import ROLE_PROMPTS
 from prompts.rules import GLOBAL_RULES
-from services.math_formatter import format_math_response
 from services.role_router import RoleRouter
 from services.history_compactor import HistoryCompactor
 from storage.history_repository import HistoryRepository
@@ -40,14 +39,6 @@ class AIResult:
 
 class AIService:
     """Локальная маршрутизация и генерация ответа одним вызовом Groq."""
-
-    CODE_ROLES = {
-        "coder",
-        "math_tutor",
-        "physics_tutor",
-        "chem_tutor",
-        "it_tutor",
-    }
 
     VALID_ROLES = set(ROLE_PROMPTS) | {"music_downloader"}
     _HORIZONTAL_RULE_RE = re.compile(r"(?m)^[ \t]*[-_=*—–]{3,}[ \t]*$")
@@ -377,8 +368,6 @@ class AIService:
         cleaned = normalized_text.strip()
         if had_trailing_newline:
             cleaned += "\n"
-        if role == "math_tutor":
-            return format_math_response(cleaned)
         return cleaned
 
     _REFUSAL_PREFIX_RE = re.compile(
@@ -476,7 +465,10 @@ class AIService:
         scope_key = (scope[0], str(scope[1]))
 
         try:
-            pending = self.history.get_pending_compaction_messages(chat_id, limit=12)
+            pending = self.history.get_pending_compaction_messages(
+                chat_id,
+                limit=self.history_compactor.MIN_ARCHIVE_MESSAGES,
+            )
         except Exception:
             logger.warning(
                 "Unable to inspect history archive for compaction", exc_info=True
@@ -719,22 +711,6 @@ class AIService:
                 role=detected_role,
             )
 
-        if detected_role == "singer" and RoleRouter.is_music_lookup_request(user_text):
-            logger.info(
-                "ai.routing.completed | action=music_search role=%s "
-                "total_ms=%.1f (read=%.1f routing=%.1f write=%.1f)",
-                detected_role,
-                (time.perf_counter() - request_started) * 1000,
-                history_read_ms,
-                routing_ms,
-                history_exchange_write_ms,
-            )
-            return AIResult(
-                action="music_search",
-                query=user_text,
-                role=detected_role,
-            )
-
         long_term_context = self.history_compactor.get_context(chat_id, actor_id)
         system_prompt = self._build_system_prompt(
             detected_role,
@@ -747,8 +723,8 @@ class AIService:
         ]
 
         # Keep stored history independently from the prompt budget. Only the
-        # latest five exchanges are sent to Groq; older messages remain available
-        # for a future summary/memory layer instead of inflating every request.
+        # The configured bounded window is sent to Groq; older messages remain
+        # available for the long-term memory layer without inflating each request.
         for item in self._select_history_context(chat_history):
             normalized_item = self._normalize_history_message(item)
             message_content = normalized_item["content"]
@@ -759,12 +735,6 @@ class AIService:
                 and author_name
             ):
                 message_content = f"[{author_name}]: {message_content}"
-
-            # Старые математические ответы могли содержать LaTeX.
-            # Нормализуем историю перед отправкой модели, чтобы она
-            # не копировала прежний формат в новых решениях.
-            if detected_role == "math_tutor" and isinstance(message_content, str):
-                message_content = format_math_response(message_content)
 
             messages.append(
                 cast(
@@ -791,10 +761,6 @@ class AIService:
 
         temperature = 0.7
         reasoning = "low"
-
-        if detected_role == "singer":
-            temperature = 0.5
-            reasoning = "low"
 
         # Genius выполняется отдельной фоновой музыкальной сессией из
         # handlers.common. Не блокируем ответ ИИ сетевым поиском текста песни.

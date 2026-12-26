@@ -81,7 +81,7 @@ class MusicMenuWorkflow:
             return
         self._show_music_screen(
             chat_id,
-            "Что будем слушать?\nВыбери, что хочешь сделать.",
+            "Что будем слушать?\nВыбери действие ниже.",
             self._music_menu_markup(),
             "menu",
             actor_id=actor_id,
